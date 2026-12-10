@@ -1,0 +1,71 @@
+"""T1.2: the gateway returns text, usage and stop_reason; cut-off structured output raises.
+Uses a mocked HTTP transport: the real SDK runs, but nothing goes over the network."""
+import pytest
+from pydantic import BaseModel
+
+from conftest import anthropic_message
+from researchops.llm.gateway import LLMGateway, LLMResult
+
+
+class Queries(BaseModel):
+    queries: list[str]
+
+
+async def test_complete_returns_text_usage_and_stop_reason(mock_anthropic):
+    mock = mock_anthropic(anthropic_message("Hello report", input_tokens=42, output_tokens=7))
+    gw = LLMGateway(client=mock.client)
+
+    res = await gw.complete(task="write", agent="test", system="sys", user="question")
+
+    assert isinstance(res, LLMResult)
+    assert res.text == "Hello report"
+    assert (res.input_tokens, res.output_tokens) == (42, 7)
+    assert res.stop_reason == "end_turn"
+    assert res.latency_ms >= 0
+    # The router chose the model: "write" is a smart task -> model_smart default.
+    assert res.model == "claude-sonnet-5-5"
+    sent = mock.requests[0]
+    assert sent["model"] == "claude-sonnet-5-5"
+    assert sent["system"] == "sys"
+    assert sent["messages"] == [{"role": "user", "content": "question"}]
+
+
+async def test_fast_task_goes_to_fast_model(mock_anthropic):
+    mock = mock_anthropic(anthropic_message("summary"))
+    res = await LLMGateway(client=mock.client).complete(task="summarise", agent="t", system="s", user="u")
+    assert res.model == mock.requests[0]["model"] == "claude-haiku-5-5"
+
+
+async def test_complete_reports_cutoff_without_raising(mock_anthropic):
+    # Plain text: a cut-off answer is still usable, so we return it and let the caller check.
+    mock = mock_anthropic(anthropic_message("half a report", stop_reason="max_tokens"))
+    res = await LLMGateway(client=mock.client).complete(task="write", agent="t", system="s", user="u")
+    assert res.stop_reason == "max_tokens"
+    assert res.text == "half a report"
+
+
+async def test_complete_structured_returns_validated_model(mock_anthropic):
+    mock = mock_anthropic(anthropic_message('{"queries": ["a", "b", "c"]}'))
+    out = await LLMGateway(client=mock.client).complete_structured(
+        task="plan", agent="t", system="s", user="u", schema=Queries)
+    assert isinstance(out, Queries)
+    assert out.queries == ["a", "b", "c"]
+
+
+async def test_complete_structured_cutoff_broken_json_raises(mock_anthropic):
+    # Structured: half a JSON object is useless, so a cut-off answer must raise.
+    # Here the SDK itself fails to parse the broken JSON and raises pydantic's ValidationError,
+    # which is a subclass of ValueError, before our own check runs.
+    mock = mock_anthropic(anthropic_message('{"queries": ["a", "b"', stop_reason="max_tokens"))
+    gw = LLMGateway(client=mock.client)
+    with pytest.raises(ValueError):
+        await gw.complete_structured(task="plan", agent="t", system="s", user="u", schema=Queries)
+
+
+async def test_complete_structured_cutoff_valid_json_still_raises(mock_anthropic):
+    # The JSON happens to parse, but stop_reason says the model was cut off, so the answer
+    # may be incomplete (e.g. a list missing items). Our gateway check catches this case.
+    mock = mock_anthropic(anthropic_message('{"queries": ["a"]}', stop_reason="max_tokens"))
+    gw = LLMGateway(client=mock.client)
+    with pytest.raises(ValueError, match="max_tokens"):
+        await gw.complete_structured(task="plan", agent="t", system="s", user="u", schema=Queries)

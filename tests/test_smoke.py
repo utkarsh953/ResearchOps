@@ -4,17 +4,7 @@ from pydantic import ValidationError
 
 from researchops.config import Settings, get_settings
 
-
-@pytest.fixture
-def fake_env(monkeypatch):
-    # Fake keys via env vars; never touch the real .env in tests.
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic")
-    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily")
-    for var in ("MODEL_SMART", "MODEL_FAST"):
-        monkeypatch.delenv(var, raising=False)
-    get_settings.cache_clear()   # get_settings() is lru_cached; reset so each test reads fresh env
-    yield
-    get_settings.cache_clear()
+# fake_env (fake keys, no real .env) is an autouse fixture in conftest.py
 
 
 def test_package_imports():
