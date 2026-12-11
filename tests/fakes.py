@@ -1,0 +1,40 @@
+# tests/fakes.py  (Week 1, grows with the project) — no API calls, no cost
+from researchops.llm.gateway import LLMResult
+
+
+class FakeGateway:
+    """Drop-in replacement for LLMGateway in tests.
+    texts:      task -> reply text            (for complete / stream)
+    structured: schema name -> dict, or a function(user_text) -> dict"""
+
+    def __init__(self, texts=None, structured=None):
+        self.texts, self.structured, self.calls = texts or {}, structured or {}, []
+
+    def _result(self, task):
+        text = self.texts.get(task, f"fake {task}")
+        return LLMResult(text=text, model="fake", input_tokens=10, output_tokens=10,
+                         latency_ms=1.0, stop_reason="end_turn")
+
+    async def complete(self, *, task, agent, system, user, max_tokens=1024, cached_context=None):
+        self.calls.append((task, agent, user))
+        return self._result(task)
+
+    async def complete_structured(self, *, task, agent, system, user, schema, **kw):
+        self.calls.append((task, agent, user))
+        value = self.structured[schema.__name__]
+        return schema.model_validate(value(user) if callable(value) else value)
+
+
+class FakeSearch:
+    """Stands in for AsyncTavilyClient. fail_on: queries that raise."""
+    def __init__(self, fail_on=()):
+        self.fail_on, self.queries = set(fail_on), []
+
+    async def search(self, query, max_results=5, **kw):
+        self.queries.append(query)
+        if query in self.fail_on:
+            raise TimeoutError("search timed out")
+        return {"results": [{"url": f"https://example.org/{abs(hash(query))}/{i}",
+                             "title": f"{query} {i}",
+                             "content": f"{query} fact number {i}. The sky is blue."}
+                            for i in range(2)]}
