@@ -3,13 +3,28 @@ import time
 from dataclasses import dataclass
 from typing import TypeVar
 
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, Omit, omit
 from pydantic import BaseModel
 
 from researchops.config import get_settings
 from researchops.llm.router import Task, models_for
 
 T = TypeVar("T", bound=BaseModel)
+
+# Not in S1.1 (D2). Each model has its own "thinking off" switch; the wrong one is a 400 error
+# (Sonnet 5.5 rejects "disabled"). Model details live here, never in agent code.
+_THINKING_OFF: dict[str, dict] = {
+    "claude-haiku-5-5": {"type": "disabled"},          # valid at effort high or below (default: medium)
+    "claude-sonnet-5-5": {"type": "between_tools"},    # Sonnet 5.5's off switch
+}
+
+
+def thinking_for(model: str) -> dict | Omit:
+    """The `thinking` request field for `model`. `omit` = send nothing (the model's default),
+    used when thinking is enabled in settings, or for a model we have no off switch for."""
+    if get_settings().llm_thinking:
+        return omit
+    return _THINKING_OFF.get(model, omit)
 
 
 @dataclass
@@ -33,7 +48,7 @@ class LLMGateway:
         model = models_for(task)[0]
         start = time.perf_counter()
         resp = await self.client.messages.create(
-            model=model, max_tokens=max_tokens, system=system,
+            model=model, max_tokens=max_tokens, system=system, thinking=thinking_for(model),
             messages=[{"role": "user", "content": user}])
         return LLMResult(text="".join(b.text for b in resp.content if b.type == "text"),
                          model=model, input_tokens=resp.usage.input_tokens,
@@ -45,8 +60,9 @@ class LLMGateway:
                                   schema: type[T], max_tokens: int = 1024) -> T:
         """Structured output: the API constrains the answer to the JSON Schema of `schema`,
         and the SDK validates it into a Pydantic object."""
+        model = models_for(task)[0]
         resp = await self.client.messages.parse(
-            model=models_for(task)[0], max_tokens=max_tokens, system=system,
+            model=model, max_tokens=max_tokens, system=system, thinking=thinking_for(model),
             messages=[{"role": "user", "content": user}], output_format=schema)
         if resp.stop_reason == "max_tokens" or resp.parsed_output is None:
             raise ValueError(f"No complete structured output (stop_reason={resp.stop_reason})")

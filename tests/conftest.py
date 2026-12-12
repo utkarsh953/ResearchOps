@@ -15,7 +15,7 @@ def fake_env(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic")
     monkeypatch.setenv("TAVILY_API_KEY", "test-tavily")
-    for var in ("MODEL_SMART", "MODEL_FAST"):
+    for var in ("MODEL_SMART", "MODEL_FAST", "LLM_THINKING"):
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()   # get_settings() is lru_cached; reset so each test reads fresh env
     yield

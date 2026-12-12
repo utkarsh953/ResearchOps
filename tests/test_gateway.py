@@ -4,6 +4,7 @@ import pytest
 from pydantic import BaseModel
 
 from conftest import anthropic_message
+from researchops.config import get_settings
 from researchops.llm.gateway import LLMGateway, LLMResult
 
 
@@ -69,3 +70,48 @@ async def test_complete_structured_cutoff_valid_json_still_raises(mock_anthropic
     gw = LLMGateway(client=mock.client)
     with pytest.raises(ValueError, match="max_tokens"):
         await gw.complete_structured(task="plan", agent="t", system="s", user="u", schema=Queries)
+
+
+# --- D2: thinking is off by default, with the right switch per model -------------------------
+# Defaults (conftest): "write" -> model_smart = claude-sonnet-5-5, "summarise" -> claude-haiku-5-5.
+
+async def test_haiku_gets_thinking_disabled(mock_anthropic):
+    mock = mock_anthropic(anthropic_message("s"))
+    await LLMGateway(client=mock.client).complete(task="summarise", agent="t", system="s", user="u")
+    assert mock.requests[0]["model"] == "claude-haiku-5-5"
+    assert mock.requests[0]["thinking"] == {"type": "disabled"}
+
+
+async def test_sonnet_gets_between_tools_not_disabled(mock_anthropic):
+    # Sonnet 5.5 rejects {"type": "disabled"} with a 400, so it must get its own off switch.
+    mock = mock_anthropic(anthropic_message("r"))
+    await LLMGateway(client=mock.client).complete(task="write", agent="t", system="s", user="u")
+    assert mock.requests[0]["model"] == "claude-sonnet-5-5"
+    assert mock.requests[0]["thinking"] == {"type": "between_tools"}
+
+
+async def test_structured_calls_also_turn_thinking_off(mock_anthropic):
+    # The verifier (max_tokens=400) is a structured call: it is the one that needs this most.
+    mock = mock_anthropic(anthropic_message('{"queries": ["a"]}'))
+    await LLMGateway(client=mock.client).complete_structured(
+        task="extract", agent="t", system="s", user="u", schema=Queries)
+    assert mock.requests[0]["thinking"] == {"type": "disabled"}
+
+
+async def test_llm_thinking_true_sends_no_thinking_field(mock_anthropic, monkeypatch):
+    monkeypatch.setenv("LLM_THINKING", "true")
+    get_settings.cache_clear()
+    mock = mock_anthropic(anthropic_message("r"))
+    gw = LLMGateway(client=mock.client)
+    await gw.complete(task="write", agent="t", system="s", user="u")
+    await gw.complete(task="summarise", agent="t", system="s", user="u")
+    assert all("thinking" not in body for body in mock.requests)   # model default (adaptive)
+
+
+async def test_unknown_model_sends_no_thinking_field(mock_anthropic, monkeypatch):
+    # No known off switch -> send nothing rather than risk a 400 on a model we haven't checked.
+    monkeypatch.setenv("MODEL_FAST", "some-future-model")
+    get_settings.cache_clear()
+    mock = mock_anthropic(anthropic_message("s"))
+    await LLMGateway(client=mock.client).complete(task="summarise", agent="t", system="s", user="u")
+    assert "thinking" not in mock.requests[0]

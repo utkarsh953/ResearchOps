@@ -13,6 +13,9 @@ class Settings(BaseSettings):
 
     model_smart: str = "claude-sonnet-5-5"   # planning, final writing
     model_fast: str = "claude-haiku-5-5"     # summaries, extraction, verification
+    # Not in S1.4 (D2): Haiku/Sonnet 5.5 think by default, and thinking tokens count toward
+    # max_tokens. Off keeps the plan's tight limits (e.g. verify: 400) safe. True = model default.
+    llm_thinking: bool = False
     llm_timeout_s: float = 60.0
     llm_max_concurrency: int = 4             # max LLM calls in flight per process
     max_sources_per_query: int = 5
