@@ -14,7 +14,8 @@ dependencies = [
     "typer>=0.29.3",
 ]
 
-# [project.scripts] (the `researchops` CLI command) is added in T1.4, when cli.py exists.
+[project.scripts]
+researchops = "researchops.cli:app"   # creates the `researchops` command (uv run researchops ...)
 
 [build-system]
 requires = ["hatchling"]
