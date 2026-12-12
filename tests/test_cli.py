@@ -20,6 +20,8 @@ def test_ask_prints_report_and_saves_run_files(monkeypatch):
     assert result.exit_code == 0, result.output   # also proves `ask` is a subcommand (callback fix)
     assert "mRNA works like this [1]." in result.output
     [md] = Path("runs").glob("*.md")
-    assert md.read_text(encoding="utf-8") == "# Report\nmRNA works like this [1]."
+    saved = md.read_text(encoding="utf-8")
+    assert saved.startswith("# Report\nmRNA works like this [1].\n\n## Sources\n\n[1] ")
+    assert saved.count("https://example.org/") == 6     # the one copy of the sources lives in the .md
     stats = json.loads(md.with_suffix(".json").read_text())
-    assert stats["sources"] == 6
+    assert stats["sources"] == 6 and "https://" not in json.dumps(stats)   # .json stays stats only

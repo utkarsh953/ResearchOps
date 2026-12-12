@@ -1,6 +1,7 @@
 """T1.4: the baseline workflow (queries -> search -> write) with FakeGateway + FakeSearch. No API calls."""
 from fakes import FakeGateway, FakeSearch
-from researchops.pipeline.baseline import baseline
+from researchops.pipeline.baseline import baseline, sources_section
+from researchops.tools.search import Source
 
 QUESTION = "How do mRNA vaccines work?"
 
@@ -13,7 +14,7 @@ def make_gateway(queries=("q1", "q2", "q3")):
 
 async def test_baseline_returns_report_and_stats():
     text, stats = await baseline(QUESTION, make_gateway(), search_client=FakeSearch())
-    assert text == "mRNA teaches cells to make a protein [1]."
+    assert text.startswith("mRNA teaches cells to make a protein [1].\n\n## Sources\n")
     assert set(stats) == {"seconds", "sources", "in_tokens", "out_tokens", "stop_reason"}
     assert stats["sources"] == 6              # 3 queries x 2 fake results, all distinct URLs
     assert (stats["in_tokens"], stats["out_tokens"]) == (10, 10)   # from the write call
@@ -43,3 +44,23 @@ async def test_code_caps_queries_at_three():
     search = FakeSearch()
     await baseline(QUESTION, make_gateway(["a", "b", "c", "d", "e"]), search_client=search)
     assert sorted(search.queries) == ["a", "b", "c"]
+
+
+async def test_report_ends_with_code_written_sources_matching_prompt_numbers():
+    # D3: the [n] -> URL list is added by code, numbered exactly as the writer saw it.
+    gw = make_gateway()
+    text, _ = await baseline(QUESTION, gw, search_client=FakeSearch())
+    write_prompt = gw.calls[1][2]
+    body, sources = text.split("\n\n## Sources\n\n")
+    entries = sources.split("\n\n")
+    assert len(entries) == 6
+    for n, entry in enumerate(entries, 1):
+        assert entry.startswith(f"[{n}] ") and "(https://example.org/" in entry
+        assert entry in write_prompt          # same "[n] title (url)" line the writer was given
+    assert text.count("## Sources") == 1
+
+
+def test_sources_section_handles_no_sources_and_missing_title():
+    assert sources_section([]) == "\n\n## Sources\n\n(no sources found)"
+    out = sources_section([Source(url="https://a.org", title="", content="x")])
+    assert out.endswith("[1] https://a.org (https://a.org)")   # falls back to the URL
