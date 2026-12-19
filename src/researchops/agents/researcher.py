@@ -6,7 +6,7 @@ from researchops.graph.deps import Deps, node
 from researchops.graph.state import Finding, ResearchState, Subtask
 from researchops.tools.search import format_sources, search_many
 
-# Left out until their week
+# Left out until their week - will be done in the week they are introduced:
 #   Week 3: _enrich() full-page fetch (needs `import asyncio`)
 #   Week 5: `from researchops.llm.budget import BudgetExceeded` + its except branch
 #   Week 6: `from researchops.cache.redis_cache import cached_search` + the redis branch
