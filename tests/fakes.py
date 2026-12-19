@@ -5,10 +5,16 @@ from researchops.llm.gateway import LLMResult
 class FakeGateway:
     """Drop-in replacement for LLMGateway in tests.
     texts:      task -> reply text            (for complete / stream)
-    structured: schema name -> dict, or a function(user_text) -> dict"""
+    structured: schema name -> dict, or a function(user_text) -> dict
+    fail_on:    text snippets; a call whose user text contains one raises RuntimeError"""
 
-    def __init__(self, texts=None, structured=None):
+    def __init__(self, texts=None, structured=None, fail_on=()):
         self.texts, self.structured, self.calls = texts or {}, structured or {}, []
+        self.fail_on = tuple(fail_on)
+
+    def _maybe_fail(self, user):
+        if any(snippet in user for snippet in self.fail_on):
+            raise RuntimeError("fake LLM failure")
 
     def _result(self, task):
         text = self.texts.get(task, f"fake {task}")
@@ -17,10 +23,12 @@ class FakeGateway:
 
     async def complete(self, *, task, agent, system, user, max_tokens=1024, cached_context=None):
         self.calls.append((task, agent, user))
+        self._maybe_fail(user)
         return self._result(task)
 
     async def complete_structured(self, *, task, agent, system, user, schema, **kw):
         self.calls.append((task, agent, user))
+        self._maybe_fail(user)
         value = self.structured[schema.__name__]
         return schema.model_validate(value(user) if callable(value) else value)
 
