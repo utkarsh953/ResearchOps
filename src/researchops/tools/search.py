@@ -48,3 +48,12 @@ async def search_many(queries: list[str], k: int = 5, client=None) -> list[Sourc
 def format_sources(sources: list[Source], start: int = 1) -> str:
     return "\n\n".join(f"[{i}] {s.title} ({s.url})\n{s.content}"
                        for i, s in enumerate(sources, start))
+
+
+def sources_section(sources: list[Source]) -> str:
+    # Not in S1.3 (D3): code, not the model, writes the [n] -> URL list, numbered like
+    # format_sources() / SourceRegistry. Deterministic, no tokens, no invented URLs.
+    if not sources:
+        return "\n\n## Sources\n\n(no sources found)"
+    lines = "\n\n".join(f"[{i}] {s.title or s.url} ({s.url})" for i, s in enumerate(sources, 1))
+    return f"\n\n## Sources\n\n{lines}"

@@ -115,3 +115,19 @@ async def test_unknown_model_sends_no_thinking_field(mock_anthropic, monkeypatch
     mock = mock_anthropic(anthropic_message("s"))
     await LLMGateway(client=mock.client).complete(task="summarise", agent="t", system="s", user="u")
     assert "thinking" not in mock.requests[0]
+
+
+async def test_each_call_logs_one_line_and_cut_off_is_a_warning(mock_anthropic, caplog):
+    # Not in the plan: the -v log line. Sizes only, never the prompt.
+    gw = LLMGateway(client=mock_anthropic(anthropic_message("ok", input_tokens=42, output_tokens=7)).client)
+    with caplog.at_level("INFO", logger="researchops.llm.gateway"):
+        await gw.complete(task="write", agent="writer", system="sys", user="SECRET-ISH PROMPT")
+    [rec] = caplog.records
+    assert rec.levelname == "INFO"
+    assert "LLM writer/write model=claude-sonnet-5-5 in=42 out=7" in rec.getMessage()
+    assert "SECRET-ISH PROMPT" not in caplog.text
+
+    caplog.clear()
+    gw = LLMGateway(client=mock_anthropic(anthropic_message("half", stop_reason="max_tokens")).client)
+    await gw.complete(task="write", agent="writer", system="sys", user="q")
+    assert caplog.records[0].levelname == "WARNING" and "stop=max_tokens" in caplog.text

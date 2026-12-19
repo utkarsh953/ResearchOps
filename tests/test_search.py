@@ -3,7 +3,7 @@ import asyncio
 import logging
 
 from fakes import FakeSearch
-from researchops.tools.search import Source, format_sources, search, search_many
+from researchops.tools.search import Source, format_sources, search, search_many, sources_section
 
 
 class CountingSearch(FakeSearch):
@@ -84,3 +84,9 @@ def test_format_sources_numbers_from_one():
                Source(url="https://b.org", title="B", content="beta")]
     assert format_sources(sources) == "[1] A (https://a.org)\nalpha\n\n[2] B (https://b.org)\nbeta"
     assert format_sources(sources, start=5).startswith("[5] A")
+
+
+def test_sources_section_handles_no_sources_and_missing_title():
+    assert sources_section([]) == "\n\n## Sources\n\n(no sources found)"
+    out = sources_section([Source(url="https://a.org", title="", content="x")])
+    assert out.endswith("[1] https://a.org (https://a.org)")   # falls back to the URL

@@ -1,9 +1,15 @@
 # src/researchops/graph/deps.py
+import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import wraps
 
+from langgraph.config import get_config
+
 from researchops.llm.gateway import LLMGateway
+
+log = logging.getLogger(__name__)
 
 # Week 3 adds back (S2.5): `from researchops.tools.chunks import Embedder` and the
 # `embed: Embedder` field. tools/chunks.py doesn't exist until then.
@@ -37,5 +43,12 @@ def node(fn):
     async def wrapper(state, deps: Deps):
         if await deps.is_cancelled():
             raise RunCancelled()
-        return await fn(state, deps)
+        # Not in S2.5: log which graph step runs which node, and how long it took (-v).
+        step = get_config()["metadata"].get("langgraph_step")
+        who = fn.__name__ + (f" ({state['subtask'].id})" if "subtask" in state else "")
+        log.info("step %s ▶ %s", step, who)
+        t0 = time.perf_counter()
+        out = await fn(state, deps)
+        log.info("step %s ✔ %s %.2fs, wrote %s", step, who, time.perf_counter() - t0, sorted(out))
+        return out
     return wrapper

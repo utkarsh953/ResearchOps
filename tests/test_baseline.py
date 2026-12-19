@@ -1,7 +1,6 @@
 """T1.4: the baseline workflow (queries -> search -> write) with FakeGateway + FakeSearch. No API calls."""
 from fakes import FakeGateway, FakeSearch
-from researchops.pipeline.baseline import baseline, sources_section
-from researchops.tools.search import Source
+from researchops.pipeline.baseline import baseline
 
 QUESTION = "How do mRNA vaccines work?"
 
@@ -59,8 +58,3 @@ async def test_report_ends_with_code_written_sources_matching_prompt_numbers():
         assert entry in write_prompt          # same "[n] title (url)" line the writer was given
     assert text.count("## Sources") == 1
 
-
-def test_sources_section_handles_no_sources_and_missing_title():
-    assert sources_section([]) == "\n\n## Sources\n\n(no sources found)"
-    out = sources_section([Source(url="https://a.org", title="", content="x")])
-    assert out.endswith("[1] https://a.org (https://a.org)")   # falls back to the URL

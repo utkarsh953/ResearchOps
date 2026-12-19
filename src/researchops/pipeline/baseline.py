@@ -3,20 +3,11 @@ import time
 
 from pydantic import BaseModel, Field
 
-from researchops.tools.search import Source, format_sources, search_many
+from researchops.tools.search import format_sources, search_many, sources_section
 
 
 class SearchQueries(BaseModel):
     queries: list[str] = Field(description="3 different web search queries")
-
-
-def sources_section(sources: list[Source]) -> str:
-    # Not in S1.5 (D3): code, not the model, writes the [n] -> URL list, using the same
-    # numbering format_sources() gave the writer. Deterministic, no tokens, no invented URLs.
-    if not sources:
-        return "\n\n## Sources\n\n(no sources found)"
-    lines = "\n\n".join(f"[{i}] {s.title or s.url} ({s.url})" for i, s in enumerate(sources, 1))
-    return f"\n\n## Sources\n\n{lines}"
 
 
 async def baseline(question: str, gw, search_client=None) -> tuple[str, dict]:
