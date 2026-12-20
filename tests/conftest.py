@@ -1,4 +1,5 @@
 """Shared test fixtures. Tests never call paid APIs and never read the real .env."""
+import asyncio
 import json
 
 import httpx2
@@ -33,21 +34,42 @@ def anthropic_message(text: str, *, model: str = "claude-test", stop_reason: str
     }
 
 
+def api_error(status: int, err_type: str = "api_error") -> tuple[int, dict]:
+    """An error response, shaped like the API's: (status, {"type": "error", "error": {...}})."""
+    return status, {"type": "error", "error": {"type": err_type, "message": f"fake {status}"}}
+
+
 class MockAnthropic:
-    """A real AsyncAnthropic client whose HTTP layer is replaced by a canned response.
+    """A real AsyncAnthropic client whose HTTP layer is replaced by canned responses.
     The SDK's own request building and response parsing still run; only the network is faked.
-    `requests` records the JSON body of each request so tests can check what was sent."""
+    `responses` is one body, or a list played in order (the last one repeats). Each item is a
+    body (status 200), a (status, body) pair, or an exception to raise (e.g. a network error).
+    `delay` makes each response wait, to test concurrency. `requests` records each JSON body,
+    `peak` the most requests in flight at once."""
 
-    def __init__(self, body: dict):
+    def __init__(self, responses, delay: float = 0.0):
+        self.responses = responses if isinstance(responses, list) else [responses]
         self.requests: list[dict] = []
+        self.in_flight = self.peak = 0
 
-        def handler(request: httpx2.Request) -> httpx2.Response:
+        async def handler(request: httpx2.Request) -> httpx2.Response:
+            item = self.responses[min(len(self.requests), len(self.responses) - 1)]
             self.requests.append(json.loads(request.content))
-            return httpx2.Response(200, json=body)
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+            try:
+                if delay:
+                    await asyncio.sleep(delay)
+            finally:
+                self.in_flight -= 1
+            if isinstance(item, Exception):
+                raise item
+            status, body = item if isinstance(item, tuple) else (200, item)
+            return httpx2.Response(status, json=body)
 
         self.client = AsyncAnthropic(
             api_key="test-anthropic",
-            max_retries=0,   # a test failure should fail at once, not retry
+            max_retries=0,   # the SDK must not retry; only the gateway's own loop does
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
         )
 
