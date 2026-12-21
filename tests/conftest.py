@@ -42,19 +42,30 @@ def api_error(status: int, err_type: str = "api_error") -> tuple[int, dict]:
 class MockAnthropic:
     """A real AsyncAnthropic client whose HTTP layer is replaced by canned responses.
     The SDK's own request building and response parsing still run; only the network is faked.
-    `responses` is one body, or a list played in order (the last one repeats). Each item is a
+    `responses` is one body or a list played in order (the last one repeats); or pass
+    by_model={model: body-or-list} to answer each model differently. Each item is a
     body (status 200), a (status, body) pair, or an exception to raise (e.g. a network error).
     `delay` makes each response wait, to test concurrency. `requests` records each JSON body,
     `peak` the most requests in flight at once."""
 
-    def __init__(self, responses, delay: float = 0.0):
-        self.responses = responses if isinstance(responses, list) else [responses]
+    def __init__(self, responses=None, delay: float = 0.0, by_model: dict | None = None):
+        # by_model={model: responses} answers each model differently (T2.5 fallback tests);
+        # each model plays its own list in order.
+        per_model = by_model if by_model is not None else {None: responses}
+        self.responses = {m: r if isinstance(r, list) else [r] for m, r in per_model.items()}
         self.requests: list[dict] = []
         self.in_flight = self.peak = 0
 
+        def next_item(model: str):
+            key = model if model in self.responses else None
+            seq = self.responses[key]
+            n = sum(1 for r in self.requests if key is None or r["model"] == key)
+            return seq[min(n, len(seq) - 1)]
+
         async def handler(request: httpx2.Request) -> httpx2.Response:
-            item = self.responses[min(len(self.requests), len(self.responses) - 1)]
-            self.requests.append(json.loads(request.content))
+            body = json.loads(request.content)
+            item = next_item(body["model"])
+            self.requests.append(body)
             self.in_flight += 1
             self.peak = max(self.peak, self.in_flight)
             try:

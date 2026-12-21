@@ -51,7 +51,12 @@ async def test_401_is_not_retried(mock_anthropic):
     assert len(mock.requests) == 1
 
 
-async def test_overloaded_529_gives_up_after_max_attempts(mock_anthropic):
+async def test_overloaded_529_gives_up_after_max_attempts(mock_anthropic, monkeypatch):
+    # One model only (both settings the same), so no fallback: 4 attempts, then give up.
+    # The fallback after those 4 is tested in test_fallback.py (T2.5).
+    from researchops.config import get_settings
+    monkeypatch.setenv("MODEL_FAST", "claude-sonnet-5-5")
+    get_settings.cache_clear()
     mock = mock_anthropic([api_error(529, "overloaded_error")])        # repeats forever
     with pytest.raises(anthropic.InternalServerError):                  # OverloadedError is one
         await call(LLMGateway(client=mock.client))
