@@ -1,11 +1,13 @@
 # Metrics
 
-One row per milestone. Every later week is compared with the W1 baseline.
+One row per milestone. Every later week is compared with the W1 baseline. From W2, the **bold** row is the current reference.
 Cost = input/output tokens × model price.
 
 | Stage | Date | Questions | Avg time (s) | Avg sources | Avg input tokens | Avg output tokens | Est. cost / question (USD) | Truncated | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Baseline (W1) | 2026-12-12 | 5 | 10.77 | 14.8 | 6,244 | 1,550 | $0.0014 | 0 / 5 | All calls on claude-haiku-5-5, thinking off (D2), source list by code (D3); write call only |
+| W2 graph, plan as written | 2026-12-21 | 5 | 23.83 | 20.0 | 33,743 | 7,034 | $0.0069 | 25 calls / 5 runs | S2.1–S2.5b limits; researchers cut 20/21, analyst 5/5, writer 0/5; all calls counted |
+| **W2 graph (D4)** | 2026-12-21 | 5 | **22.81** | **19.0** | **31,976** | **6,589** | **$0.0065** | **0** | Researchers ≤8 one-sentence bullets, 1 URL each, 1200 tokens; analyst ≤12 points, 2500 tokens (D4); all calls counted |
 
 ## Baseline (W1): per question
 
@@ -42,6 +44,62 @@ A first baseline ran with Haiku's default thinking on. Over the same 5 questions
 - **Duplicate sources slip through:** dedupe is by exact URL, so the same page under another locale or host counts twice: Q3 [2]/[5] (Lectron `fr-ca`/`en-ca`), Q5 [2]/[10] (imbeacon with and without `www`), Q4 [3]/[4] (two Copernicus temperature pages). Duplicates make weak claims look doubly supported.
 - **Uncited sources:** on average 12.2 of 14.8 sources are cited; Q4 uses only 9 of 15.
 - **No retries:** none of the 5 runs failed, but a single API error would have ended a run (W2).
+
+## W2 graph: per question
+
+Pipeline: planner → researcher × N (parallel) → analyst → writer (T2.1–T2.3), with retries, the concurrency cap and fallback (T2.4–T2.5); all on `claude-haiku-5-5` (`.env`), thinking off. Tokens and cost now cover **every** LLM call (gateway usage tally, D5); details per run in `runs/<id>.json`. Cut off = calls that ended with `stop_reason=max_tokens`.
+
+**Pass A: the plan's limits as written** (researcher 5–10 bullets + URL each, `max_tokens=800`; analyst 1500; writer 3000).
+
+| # | Question | Run | Time (s) | Subtasks | Sources | Cited | Input tokens | Output tokens | Cut off | Words | Est. cost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | mRNA vaccines | `889d0649` | 21.36 | 4 | 20 | 19 | 32,527 | 6,501 | researcher 3/4, analyst | 673 | $0.0065 |
+| 2 | Indian company → cloud 2027 | `c9601f09` | 27.47 | 4 | 20 | 16 | 34,425 | 7,366 | researcher 4/4, analyst | 985 | $0.0071 |
+| 3 | Solid-state vs Li-ion | `7c0856ab` | 25.48 | 5 | 23 | 22 | 40,059 | 7,841 | researcher 5/5, analyst | 716 | $0.0079 |
+| 4 | Temperature rise 1900–2025 | `408f489b` | 22.64 | 4 | 20 | 20 | 31,840 | 6,848 | researcher 4/4, analyst | 705 | $0.0066 |
+| 5 | Remote work productivity | `51fb087a` | 22.18 | 4 | 17 | 15 | 29,865 | 6,614 | researcher 4/4, analyst | 693 | $0.0063 |
+| | **Average** | | **23.83** | 4.2 | **20.0** | **18.4** | **33,743** | **7,034** | 25 calls (20/21 researchers, 5/5 analyst) | **754** | **$0.0069** |
+
+**Pass B: D4 limits** (researcher ≤8 one-sentence bullets, one URL each, `max_tokens=1200`; analyst ≤12 points + disagreements, `max_tokens=2500`).
+
+| # | Question | Run | Time (s) | Subtasks | Sources | Cited | Input tokens | Output tokens | Cut off | Words | Est. cost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | mRNA vaccines | `5fc2e89d` | 19.02 | 4 | 20 | 19 | 31,380 | 5,621 | 0 | 528 | $0.0059 |
+| 2 | Indian company → cloud 2027 | `8e73e6d2` | 23.77 | 4 | 20 | 18 | 33,934 | 6,899 | 0 | 716 | $0.0068 |
+| 3 | Solid-state vs Li-ion | `7b6cfd28` | 21.23 | 4 | 19 | 18 | 32,768 | 6,276 | 0 | 585 | $0.0064 |
+| 4 | Temperature rise 1900–2025 | `1e484b99` | 23.66 | 4 | 20 | 17 | 32,114 | 6,691 | 0 | 697 | $0.0066 |
+| 5 | Remote work productivity | `39c2c6d9` | 26.38 | 4 | 16 | 16 | 29,685 | 7,460 | 0 | 934 | $0.0067 |
+| | **Average** | | **22.81** | 4.0 | **19.0** | **17.6** | **31,976** | **6,589** | **0** | **692** | **$0.0065** |
+
+### Where the tokens go (Pass B, average per run)
+
+| Agent | Calls | Input tokens | Output tokens | Est. cost | Share of cost |
+| --- | --- | --- | --- | --- | --- |
+| planner | 1 | 590 | 413 | $0.0003 | 4% |
+| researcher | 4 | 9,580 | 3,046 (762 per call) | $0.0025 | 38% |
+| analyst | 1 | 11,684 | 1,474 | $0.0019 | 29% |
+| writer | 1 | 10,122 | 1,656 | $0.0018 | 28% |
+
+The analyst and writer each read all sources in full (about 10–12K input tokens each), so input is half the cost. W5's compression and caching target this.
+
+### Graph vs baseline (W2 graph D4 against Baseline W1)
+
+| | Baseline (W1) | W2 graph (D4) | Change |
+| --- | --- | --- | --- |
+| Time | 10.77 s | 22.81 s | **2.1× slower** |
+| Cost per question | $0.0014 | $0.0065 | **4.6×** (the baseline counted its write call only; its query call adds under $0.0001) |
+| LLM calls | 2 | 7 | |
+| Sources found | 14.8 | 19.0 | +28% |
+| Distinct sources cited | 12.2 | 17.6 | **+44%** |
+| Report length | 664 words | 692 words | about the same |
+| Cut off | 0 / 5 | 0 / 5 | |
+| Failed subtasks | – | 0 / 20 | |
+| Hedges / disagreements named (rough count) | 1.4 per report | 3.2 per report | more explicit about uncertainty |
+| Sentences without `[n]` (rough count) | 20% | 15% | slightly better cited |
+
+The last two rows are rough automatic counts (keyword matches and sentence splits), not quality scores; W4's evals measure quality properly.
+
+**Pass A against Pass B:** the plan's limits cut off 25 calls in 5 runs; D4's cut off none, and cost slightly less ($0.0065 against $0.0069), because a cut-off still bills the full limit. Researchers now average 762 output tokens per call, so 1,200 leaves about a third spare. Analysts used 1,212–1,776 (Pass B): the old 1,500 would still have cut 1 of the 5 runs, and two more came within 20 tokens of it.
 
 ## Doubtful claims (W1 baseline)
 

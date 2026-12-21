@@ -102,3 +102,14 @@ async def test_researchers_run_in_parallel():
 
     await run(gateway(), SlowSearch())
     assert SlowSearch.peak == 3          # all 3 researchers were searching at once
+
+
+async def test_researcher_prompt_and_limit_agree():
+    # D4 (option C): at most 8 one-sentence bullets, one URL each, max_tokens 1200 (S2.3: 800).
+    from researchops.agents.researcher import RESEARCHER_MAX_TOKENS, RESEARCHER_SYSTEM
+    gw = gateway()
+    await run(gw, FakeSearch())
+    assert RESEARCHER_MAX_TOKENS == 1200
+    assert {mt for agent, mt in gw.max_tokens if agent == "researcher"} == {1200}
+    assert "at most 8 bullet" in RESEARCHER_SYSTEM and "one sentence each" in RESEARCHER_SYSTEM
+    assert "one most relevant source URL" in RESEARCHER_SYSTEM

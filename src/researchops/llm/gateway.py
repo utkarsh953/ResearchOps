@@ -78,6 +78,9 @@ class LLMGateway:
                                                max_retries=0)
         self._slots = asyncio.Semaphore(s.llm_max_concurrency)   # W2: cap calls in flight
         self._breakers: dict[str, CircuitBreaker] = {}             # T2.5: one per model
+        # Not in the plan (D5): one entry per successful call, so a run can report its total
+        # tokens and every cut-off. Counts only, no prices: W5's cost tracking replaces it.
+        self.usage: list[dict] = []
 
     # ---------- public API ----------
     async def complete(self, *, task: Task, agent: str, system: str, user: str,
@@ -91,8 +94,8 @@ class LLMGateway:
                            model=model, input_tokens=resp.usage.input_tokens,
                            output_tokens=resp.usage.output_tokens, latency_ms=ms,
                            stop_reason=resp.stop_reason)
-        _log_call(agent, task, model, result.input_tokens, result.output_tokens, ms,
-                  result.stop_reason)
+        self._record(agent, task, model, result.input_tokens, result.output_tokens, ms,
+                     result.stop_reason)
         return result
 
     async def complete_structured(self, *, task: Task, agent: str, system: str, user: str,
@@ -104,13 +107,18 @@ class LLMGateway:
                 model=model, max_tokens=max_tokens, system=system, thinking=thinking_for(model),
                 messages=[{"role": "user", "content": user}], output_format=schema)
         resp, model, ms = await self._run(task, agent, call)
-        _log_call(agent, task, model, resp.usage.input_tokens, resp.usage.output_tokens, ms,
-                  resp.stop_reason)
+        self._record(agent, task, model, resp.usage.input_tokens, resp.usage.output_tokens, ms,
+                     resp.stop_reason)
         if resp.stop_reason == "max_tokens" or resp.parsed_output is None:
             raise ValueError(f"No complete structured output (stop_reason={resp.stop_reason})")
         return resp.parsed_output
 
     # ---------- internals ----------
+    def _record(self, agent, task, model, tokens_in, tokens_out, ms, stop) -> None:
+        _log_call(agent, task, model, tokens_in, tokens_out, ms, stop)
+        self.usage.append({"agent": agent, "task": task, "model": model, "in": tokens_in,
+                           "out": tokens_out, "ms": round(ms), "stop": stop})
+
     def _breaker(self, model: str) -> CircuitBreaker:
         return self._breakers.setdefault(model, CircuitBreaker())
 

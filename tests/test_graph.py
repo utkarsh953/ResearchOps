@@ -76,3 +76,13 @@ async def test_progress_events_cover_every_stage():
     events = [e async for e in build_graph(Deps(gw=gateway(), search_client=FakeSearch())).astream(
         {"question": QUESTION, "findings": [], "notes": []}, stream_mode="custom")]
     assert [e["stage"] for e in events] == ["planning"] + ["research"] * 3 + ["writing"]
+
+
+async def test_analyst_prompt_and_limit_agree():
+    # D4: at most 12 key points + a disagreements list, max_tokens 2500 (S2.5b: 1500).
+    from researchops.agents.analyst_writer import ANALYST_MAX_TOKENS, ANALYST_SYSTEM
+    gw = gateway()
+    await run(gw, FakeSearch())
+    assert ANALYST_MAX_TOKENS == 2500
+    assert ("analyst", 2500) in gw.max_tokens and ("writer", 3000) in gw.max_tokens
+    assert "at most 12 key points" in ANALYST_SYSTEM and "where sources disagree" in ANALYST_SYSTEM

@@ -131,3 +131,19 @@ async def test_each_call_logs_one_line_and_cut_off_is_a_warning(mock_anthropic, 
     gw = LLMGateway(client=mock_anthropic(anthropic_message("half", stop_reason="max_tokens")).client)
     await gw.complete(task="write", agent="writer", system="sys", user="q")
     assert caplog.records[0].levelname == "WARNING" and "stop=max_tokens" in caplog.text
+
+
+async def test_usage_tally_has_one_entry_per_call(mock_anthropic):
+    # D5: complete and complete_structured both record agent, task, model, tokens, stop.
+    gw = LLMGateway(client=mock_anthropic([
+        anthropic_message("a", input_tokens=42, output_tokens=7),
+        anthropic_message('{"queries": ["x"]}', input_tokens=5, output_tokens=3),
+        anthropic_message("cut", stop_reason="max_tokens", input_tokens=9, output_tokens=800)]).client)
+    await gw.complete(task="write", agent="writer", system="s", user="q")
+    await gw.complete_structured(task="plan", agent="planner", system="s", user="q", schema=Queries)
+    await gw.complete(task="summarise", agent="researcher", system="s", user="q")
+    assert [(u["agent"], u["task"], u["in"], u["out"], u["stop"]) for u in gw.usage] == [
+        ("writer", "write", 42, 7, "end_turn"),
+        ("planner", "plan", 5, 3, "end_turn"),
+        ("researcher", "summarise", 9, 800, "max_tokens")]
+    assert all(u["ms"] >= 0 and u["model"] for u in gw.usage)

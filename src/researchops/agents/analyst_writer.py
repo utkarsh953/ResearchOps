@@ -9,8 +9,12 @@ from researchops.graph.state import ResearchState
 
 log = logging.getLogger(__name__)
 
+# D4: last sentence not in S2.5b. In Pass A the analyst stopped at max_tokens=1500 in 5 of 5
+# runs, so the writer always got a cut-off analysis. Prompt and limit now agree.
 ANALYST_SYSTEM = """Merge the research findings into key points. Flag every place where
-sources disagree. Refer to sources by their number [n] from the numbered source list."""
+sources disagree. Refer to sources by their number [n] from the numbered source list.
+Be concise: at most 12 key points, one or two sentences each, then list where sources disagree."""
+ANALYST_MAX_TOKENS = 2500         # S2.5b: 1500
 
 # Last sentence not in S2.5b (D3): code appends the numbered source list to the report.
 WRITER_SYSTEM = """Write a clear research report in Markdown with headings.
@@ -27,7 +31,8 @@ async def analyst(state: ResearchState, deps: Deps) -> dict:
     log.info("analyst: %d findings ok, failed %s; %d sources (from %d before URL dedupe)",
              len(ok), gaps or "none", len(reg.sources), sum(len(f.sources) for f in state["findings"]))
     r = await deps.gw.complete(
-        task="analyse", agent="analyst", system=ANALYST_SYSTEM, max_tokens=1500,
+        task="analyse", agent="analyst", system=ANALYST_SYSTEM,
+        max_tokens=ANALYST_MAX_TOKENS,
         user=(f"Question: {state['question']}\n\nFindings:\n"
               + "\n\n".join(f"## {f.subtask_id}\n{f.summary}" for f in ok)
               + (f"\n\nMissing subtasks (failed): {gaps}" if gaps else "")

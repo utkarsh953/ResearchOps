@@ -11,24 +11,30 @@ class FakeGateway:
     def __init__(self, texts=None, structured=None, fail_on=()):
         self.texts, self.structured, self.calls = texts or {}, structured or {}, []
         self.fail_on = tuple(fail_on)
+        self.usage = []          # same shape as LLMGateway.usage (D5)
+        self.max_tokens = []     # (agent, max_tokens) per call, to check each agent's limit
 
     def _maybe_fail(self, user):
         if any(snippet in user for snippet in self.fail_on):
             raise RuntimeError("fake LLM failure")
 
-    def _result(self, task):
+    def _result(self, task, agent="fake"):
+        self.usage.append({"agent": agent, "task": task, "model": "fake", "in": 10, "out": 10,
+                           "ms": 1, "stop": "end_turn"})
         text = self.texts.get(task, f"fake {task}")
         return LLMResult(text=text, model="fake", input_tokens=10, output_tokens=10,
                          latency_ms=1.0, stop_reason="end_turn")
 
     async def complete(self, *, task, agent, system, user, max_tokens=1024, cached_context=None):
         self.calls.append((task, agent, user))
+        self.max_tokens.append((agent, max_tokens))
         self._maybe_fail(user)
-        return self._result(task)
+        return self._result(task, agent)
 
     async def complete_structured(self, *, task, agent, system, user, schema, **kw):
         self.calls.append((task, agent, user))
         self._maybe_fail(user)
+        self._result(task, agent)    # record usage like a real structured call
         value = self.structured[schema.__name__]
         return schema.model_validate(value(user) if callable(value) else value)
 

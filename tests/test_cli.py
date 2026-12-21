@@ -32,8 +32,34 @@ def test_ask_runs_the_graph_and_saves_run_files(monkeypatch):
     assert saved.startswith("# Report\nmRNA works like this [1].\n\n## Sources\n\n[1] ")
     assert saved.count("https://example.org/") == 6     # 3 subtasks x 2 fake results (D3 list)
     stats = json.loads(md.with_suffix(".json").read_text())
+    assert stats["question"] == "How do mRNA vaccines work?"
     assert stats["sources"] == 6 and stats["subtasks"] == 3 and stats["failed_subtasks"] == []
     assert stats["seconds"] >= 0
+    # T2.6 / D5: totals over ALL calls, per agent, and the findings themselves.
+    u = stats["usage"]
+    assert u["calls"] == 6 and (u["in_tokens"], u["out_tokens"]) == (60, 60)   # FakeGateway: 10/10
+    assert {a: v["calls"] for a, v in u["by_agent"].items()} == \
+        {"planner": 1, "researcher": 3, "analyst": 1, "writer": 1}
+    assert u["cut_offs"] == []
+    assert [f["subtask_id"] for f in stats["findings"]] == ["t1", "t2", "t3"]
+    assert stats["findings"][0] == {"subtask_id": "t1", "question": "sub-question 1", "error": None,
+                                    "sources": 2, "summary": "fake summarise"}
+    assert "'cut_offs': 0" in result.output       # short summary on screen, details in .json
+
+
+def test_usage_summary_totals_and_cut_offs():
+    from researchops.cli import usage_summary
+    usage = [{"agent": "researcher", "task": "summarise", "model": "m1", "in": 100, "out": 800,
+              "ms": 1, "stop": "max_tokens"},
+             {"agent": "researcher", "task": "summarise", "model": "m1", "in": 50, "out": 300,
+              "ms": 1, "stop": "end_turn"},
+             {"agent": "writer", "task": "write", "model": "m2", "in": 1000, "out": 1500,
+              "ms": 1, "stop": "end_turn"}]
+    s = usage_summary(usage)
+    assert (s["calls"], s["in_tokens"], s["out_tokens"]) == (3, 1150, 2600)
+    assert s["by_agent"]["researcher"] == {"calls": 2, "in": 150, "out": 1100, "cut_off": 1}
+    assert s["cut_offs"] == ["researcher/summarise out=800"]
+    assert s["models"] == ["m1", "m2"]
 
 
 def test_verbose_flag_logs_each_step(monkeypatch, caplog):

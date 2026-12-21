@@ -99,3 +99,12 @@ async def test_structured_calls_fall_back_too(mock_anthropic):
         task="plan", agent="planner", system="s", user="q", schema=Queries)
     assert q.queries == ["a"]
     assert models_called(mock) == [SONNET] * 4 + [HAIKU]
+
+
+async def test_usage_tally_records_the_model_that_answered(mock_anthropic):
+    # D5: the tally has one entry per successful call; failed attempts aren't billed calls.
+    mock = mock_anthropic(by_model={SONNET: OVERLOADED, HAIKU: OK})
+    gw = LLMGateway(client=mock.client)
+    await write(gw)
+    assert [(u["agent"], u["task"], u["model"], u["stop"]) for u in gw.usage] == \
+        [("writer", "write", HAIKU, "end_turn")]
