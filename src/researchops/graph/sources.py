@@ -1,8 +1,6 @@
-# src/researchops/graph/sources.py  (Week 2 start of S3.1)
+# src/researchops/graph/sources.py  (S3.1; chunks() added in Week 3, T3.3)
+from researchops.tools.chunks import Chunk, chunk_text
 from researchops.tools.search import Source
-
-# Week 3 adds back (S3.1): `from researchops.tools.chunks import Chunk, chunk_text` and the
-# `chunks()` method. tools/chunks.py doesn't exist until then.
 
 
 class SourceRegistry:
@@ -31,6 +29,11 @@ class SourceRegistry:
             sid = len(self.sources) + 1
             self.sources[sid], self._by_url[s.url] = s, sid
         return self._by_url[s.url]
+
+    def chunks(self) -> list[Chunk]:
+        return [Chunk(chunk_id=f"S{sid}#{i}", source_id=sid, url=s.url, text=t)
+                for sid, s in self.sources.items()
+                for i, t in enumerate(chunk_text(s.content), 1)]
 
     def format(self, ids: list[int] | None = None) -> str:
         ids = ids or list(self.sources)

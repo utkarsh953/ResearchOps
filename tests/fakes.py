@@ -1,4 +1,9 @@
 # tests/fakes.py  (Week 1, grows with the project) — no API calls, no cost
+import re
+import zlib
+
+import numpy as np
+
 from researchops.llm.gateway import LLMResult
 
 
@@ -53,3 +58,15 @@ class FakeSearch:
                              "title": f"{query} {i}",
                              "content": f"{query} fact number {i}. The sky is blue."}
                             for i in range(2)]}
+
+
+def fake_embed(texts, dim: int = 512) -> np.ndarray:
+    """Week 3: a tiny bag-of-words stand-in for fastembed (no model download).
+    Each word adds 1 to one slot, so texts that share words point the same way.
+    crc32, not hash(): Python's hash() changes between runs, crc32 never does."""
+    texts = list(texts)
+    vecs = np.zeros((len(texts), dim))
+    for row, text in enumerate(texts):
+        for word in re.findall(r"[a-z0-9]+", text.lower()):
+            vecs[row, zlib.crc32(word.encode()) % dim] += 1
+    return vecs
