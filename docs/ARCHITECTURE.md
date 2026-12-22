@@ -50,7 +50,7 @@ flowchart TD
 
 ### The graph, as LangGraph sees it
 
-Generated from the code, so it always matches `graph/build.py`:
+Generated from the code, so it always matches `graph/build.py`. After regenerating, add `color:#1a1a1a` to the `classDef default` and `classDef last` lines: LangGraph sets a light fill but no text colour, so in a dark theme the labels come out white on white.
 
 ```bash
 uv run python -c "from researchops.graph.build import build_graph; from researchops.graph.deps import Deps; print(build_graph(Deps(gw=None)).get_graph().draw_mermaid())"
@@ -74,9 +74,9 @@ graph TD;
 	planner -.-> researcher;
 	researcher --> analyst;
 	writer --> __end__;
-	classDef default fill:#f2f0ff,line-height:1.2
+	classDef default fill:#f2f0ff,color:#1a1a1a,line-height:1.2
 	classDef first fill-opacity:0
-	classDef last fill:#bfb6fc
+	classDef last fill:#bfb6fc,color:#1a1a1a
 
 ```
 
