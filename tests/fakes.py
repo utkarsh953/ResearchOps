@@ -33,6 +33,7 @@ class FakeGateway:
 
     async def complete_structured(self, *, task, agent, system, user, schema, **kw):
         self.calls.append((task, agent, user))
+        self.max_tokens.append((agent, kw.get("max_tokens", 1024)))
         self._maybe_fail(user)
         self._result(task, agent)    # record usage like a real structured call
         value = self.structured[schema.__name__]
