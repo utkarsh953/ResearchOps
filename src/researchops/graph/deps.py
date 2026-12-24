@@ -8,11 +8,9 @@ from functools import wraps
 from langgraph.config import get_config
 
 from researchops.llm.gateway import LLMGateway
+from researchops.tools.chunks import Embedder
 
 log = logging.getLogger(__name__)
-
-# Week 3 adds back (S2.5): `from researchops.tools.chunks import Embedder` and the
-# `embed: Embedder` field. tools/chunks.py doesn't exist until then.
 
 MAX_SUBTASKS = 5
 MAX_CLAIMS = 40
@@ -31,6 +29,7 @@ async def _never_cancelled() -> bool:
 class Deps:
     """Things nodes need that must NOT live in graph state (clients aren't serialisable)."""
     gw: LLMGateway
+    embed: Embedder                                # Week 3: texts -> vectors (retrieval)
     search_client: object | None = None            # None = real Tavily client
     fetch: Callable[[str], Awaitable[str]] | None = None   # None = no full-page fetch
     is_cancelled: Callable[[], Awaitable[bool]] = field(default=_never_cancelled)

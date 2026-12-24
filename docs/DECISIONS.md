@@ -70,3 +70,11 @@ One entry per week (at least). Newest at the bottom.
 - **Choice:** keep 5 failures / 30 s. Added: the gateway skips a model it already tried (`[haiku, haiku]` from this project's `.env` is tried once, not twice), logs fallbacks and an opening circuit as WARNINGs, and returns the model that actually answered.
 - **Trade-off:** in CLI mode a failing model still costs each call its full retries (up to about 7 s of waiting) before the fallback; "fail fast" only happens after 5 failed calls in the same gateway. A lower threshold would open on short blips.
 - **Measured result:** tested only with mocks (fake clock walk; primary 529 ×4 → fallback answers; open circuit sends 0 requests). It pays off in W7, where one worker shares one gateway across many runs. With this project's `.env` (Haiku for every task) there is no real fallback model; set `MODEL_FAST` to another model to get one.
+
+### D8: A failed verify call marks only that claim `not_found` (W3, 2026-12-22), not in S3.4
+
+- **Context:** the verify node checks up to 40 claims in parallel with `asyncio.gather`. S3.4 doesn't say what happens when one call fails (an API error after retries and fallback, or a cut-off structured output). With a plain `gather`, one failure out of 40 raises and the whole run is lost.
+- **Options:** (a) as in S3.4: let it raise; (b) `gather(return_exceptions=True)` and skip the claim; (c) catch per claim, log a WARNING, mark the claim `not_found`.
+- **Choice:** (c). It works like a failed researcher (graceful degradation): the run continues, the verification table still has a row for every claim, and the WARNING names the claim.
+- **Trade-off:** a true claim whose call failed looks unsupported, so the reviser (T3.5) may soften or remove it. That's the safe direction: a report never keeps an unchecked claim as if it were checked. Rejected: (a) a 1-in-40 blip costs the whole run; (b) a claim without a verdict breaks the rule "every final claim has a verdict".
+- **Measured result:** tested with fakes (claim 2 of 3 fails → `supported`, `not_found`, `supported`, in claim order). Real failure rates come with T3.6.

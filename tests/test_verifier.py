@@ -1,13 +1,23 @@
-"""T3.2: claim extraction with FakeGateway (no API calls). The @node wrapper reads the graph
-config, so each test runs extract_claims in a one-node graph: START -> extract_claims -> END."""
+"""T3.2 claim extraction and T3.4 verification with FakeGateway (no API calls). The @node
+wrapper reads the graph config, so each test runs its node in a one-node graph: START -> node -> END."""
+import re
 from functools import partial
 
+import pytest
 from langgraph.graph import END, START, StateGraph
 
-from fakes import FakeGateway
-from researchops.agents.verifier import EXTRACT_MAX_TOKENS, extract_claims
+from fakes import FakeGateway, fake_embed
+from researchops.agents.verifier import (
+    EXTRACT_MAX_TOKENS,
+    VERIFY_MAX_TOKENS,
+    extract_claims,
+    quote_is_real,
+    verify,
+)
 from researchops.graph.deps import MAX_CLAIMS, Deps
-from researchops.graph.state import ResearchState
+from researchops.graph.state import Claim, ResearchState, Verdict
+from researchops.tools.chunks import Chunk
+from researchops.tools.search import Source
 
 DRAFT = "# Report\n\nHaiku 5.5 costs $0.10 per 1M input tokens [3]. It is fast [1][2]."
 
@@ -17,11 +27,11 @@ def claims_of(n):
                        for i in range(1, n + 1)]}
 
 
-def one_node_graph(gw):
+def one_node_graph(gw, fn=extract_claims):
     g = StateGraph(ResearchState)
-    g.add_node("extract_claims", partial(extract_claims, deps=Deps(gw=gw)))
-    g.add_edge(START, "extract_claims")
-    g.add_edge("extract_claims", END)
+    g.add_node(fn.__name__, partial(fn, deps=Deps(gw=gw, embed=fake_embed)))
+    g.add_edge(START, fn.__name__)
+    g.add_edge(fn.__name__, END)
     return g.compile()
 
 
@@ -50,3 +60,98 @@ async def test_exactly_max_claims_is_unchanged():
     gw = FakeGateway(structured={"Claims": claims_of(MAX_CLAIMS)})
     out = await one_node_graph(gw).ainvoke({"draft": DRAFT})
     assert len(out["claims"]) == MAX_CLAIMS
+
+
+# --- T3.4: quote_is_real ----------------------------------------------------------------
+
+CHUNKS = {"S1#1": Chunk(chunk_id="S1#1", source_id=1, url="https://a.org",
+                        text="Claude Haiku 5.5 costs $0.10 per million input tokens."),
+          "S2#1": Chunk(chunk_id="S2#1", source_id=2, url="https://b.org",
+                        text="The weather in Paris was sunny.")}
+
+
+def verdict(label, chunk_id=None, quote=None):
+    return Verdict(claim_id="c1", label=label, evidence_chunk_id=chunk_id, quote=quote)
+
+
+@pytest.mark.parametrize("v, ok", [
+    (verdict("supported", "S1#1", "costs $0.10 per million"), True),          # exact words
+    (verdict("supported", "S1#1", "COSTS   $0.10\nper million"), True),       # case/spaces ignored
+    (verdict("contradicted", "S1#1", "costs $0.10 per million"), True),
+    (verdict("supported", "S1#1", "costs $0.05 per million"), False),         # made-up quote
+    (verdict("supported", "S2#1", "costs $0.10 per million"), False),         # real, wrong chunk
+    (verdict("supported", "S9#9", "costs $0.10 per million"), False),         # chunk doesn't exist
+    (verdict("supported", None, "costs $0.10 per million"), False),           # no chunk id
+    (verdict("supported", "S1#1", ""), False),                                # empty quote
+    (verdict("not_found"), True),                                             # needs no quote
+])
+def test_quote_is_real(v, ok):
+    assert quote_is_real(v, CHUNKS) is ok
+
+
+# --- T3.4: the verify node --------------------------------------------------------------
+
+SOURCES = [Source(url="https://a.org", title="A", content=CHUNKS["S1#1"].text),
+           Source(url="https://b.org", title="B", content=CHUNKS["S2#1"].text)]
+
+
+def claims(n):
+    return [Claim(id=f"c{i}", text=f"Haiku 5.5 costs $0.10 fact {i}") for i in range(1, n + 1)]
+
+
+def verifier_says(**by_claim):
+    """Fake verifier: claim id -> verdict dict, read from the 'Claim cN:' line of the prompt."""
+    def answer(user):
+        cid = re.search(r"Claim (c\d+):", user).group(1)
+        return {"claim_id": "model-wrote-this", **by_claim[cid]}
+    return answer
+
+
+async def run_verify(gw, n):
+    return await one_node_graph(gw, verify).ainvoke({"sources": SOURCES, "claims": claims(n)})
+
+
+async def test_real_quote_stays_supported_and_code_sets_claim_id():
+    gw = FakeGateway(structured={"Verdict": verifier_says(
+        c1={"label": "supported", "evidence_chunk_id": "S1#1", "quote": "costs $0.10 per million"})})
+    [v] = (await run_verify(gw, 1))["verdicts"]
+    assert (v.claim_id, v.label, v.evidence_chunk_id) == ("c1", "supported", "S1#1")
+
+    [(task, agent, user)] = gw.calls
+    assert (task, agent) == ("verify", "verifier")
+    assert "[S1#1] (https://a.org)" in user and "[S2#1] (https://b.org)" in user   # the whole pack
+    assert "Most similar chunks: S1#1, S2#1" in user                               # top_k hints
+    assert gw.max_tokens == [("verifier", VERIFY_MAX_TOKENS)]
+
+
+async def test_made_up_quote_is_downgraded_to_not_found():
+    gw = FakeGateway(structured={"Verdict": verifier_says(
+        c1={"label": "supported", "evidence_chunk_id": "S1#1", "quote": "costs $0.01 per million"})})
+    [v] = (await run_verify(gw, 1))["verdicts"]
+    assert (v.claim_id, v.label, v.quote, v.evidence_chunk_id) == ("c1", "not_found", None, None)
+
+
+async def test_missing_chunk_id_is_handled():
+    gw = FakeGateway(structured={"Verdict": verifier_says(
+        c1={"label": "contradicted", "evidence_chunk_id": "S9#9", "quote": "costs $0.10"},
+        c2={"label": "supported", "quote": "costs $0.10"})})                  # no chunk id at all
+    verdicts = (await run_verify(gw, 2))["verdicts"]
+    assert [(v.claim_id, v.label) for v in verdicts] == [("c1", "not_found"), ("c2", "not_found")]
+
+
+async def test_a_failed_call_marks_only_that_claim_not_found():      # D8
+    good = {"label": "supported", "evidence_chunk_id": "S1#1", "quote": "costs $0.10"}
+    gw = FakeGateway(structured={"Verdict": verifier_says(c1=good, c3=good)},
+                     fail_on=["Claim c2:"])
+    verdicts = (await run_verify(gw, 3))["verdicts"]
+    assert [(v.claim_id, v.label) for v in verdicts] == [
+        ("c1", "supported"), ("c2", "not_found"), ("c3", "supported")]   # order = claim order
+
+
+async def test_verdicts_run_in_parallel():
+    good = {"label": "supported", "evidence_chunk_id": "S1#1", "quote": "costs $0.10"}
+    gw = FakeGateway(structured={"Verdict": verifier_says(**{f"c{i}": good for i in range(1, 6)})},
+                     delay=0.05)
+    verdicts = (await run_verify(gw, 5))["verdicts"]
+    assert len(verdicts) == 5
+    assert gw.peak_in_flight == 5      # all 5 calls were waiting at the same time, not one by one

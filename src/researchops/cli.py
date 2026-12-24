@@ -21,7 +21,8 @@ def main():
 async def run_graph(question: str, run_id: str, gw) -> dict:
     from researchops.graph.build import RECURSION_LIMIT, build_graph
     from researchops.graph.deps import Deps
-    graph = build_graph(Deps(gw=gw))
+    from researchops.tools.chunks import fastembed_embedder
+    graph = build_graph(Deps(gw=gw, embed=fastembed_embedder()))
     return await graph.ainvoke({"run_id": run_id, "question": question, "findings": [], "notes": []},
                                config={"recursion_limit": RECURSION_LIMIT})
 

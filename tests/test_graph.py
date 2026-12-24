@@ -1,6 +1,6 @@
 """T2.3: the whole Week 2 graph end to end with fakes:
 planner -> researcher x N -> analyst -> writer. No API calls."""
-from fakes import FakeGateway, FakeSearch
+from fakes import FakeGateway, FakeSearch, fake_embed
 from researchops.graph.build import RECURSION_LIMIT, build_graph
 from researchops.graph.deps import Deps
 
@@ -17,7 +17,7 @@ def gateway():
 
 
 async def run(gw, search):
-    return await build_graph(Deps(gw=gw, search_client=search)).ainvoke(
+    return await build_graph(Deps(gw=gw, embed=fake_embed, search_client=search)).ainvoke(
         {"run_id": "test", "question": QUESTION, "findings": [], "notes": []},
         config={"recursion_limit": RECURSION_LIMIT})
 
@@ -73,7 +73,7 @@ async def test_writer_gets_question_analysis_and_same_numbered_sources():
 
 
 async def test_progress_events_cover_every_stage():
-    events = [e async for e in build_graph(Deps(gw=gateway(), search_client=FakeSearch())).astream(
+    events = [e async for e in build_graph(Deps(gw=gateway(), embed=fake_embed, search_client=FakeSearch())).astream(
         {"question": QUESTION, "findings": [], "notes": []}, stream_mode="custom")]
     assert [e["stage"] for e in events] == ["planning"] + ["research"] * 3 + ["writing"]
 

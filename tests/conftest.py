@@ -6,6 +6,7 @@ import httpx2
 import pytest
 from anthropic import AsyncAnthropic
 
+from fakes import fake_embed
 from researchops.config import get_settings
 
 
@@ -19,6 +20,9 @@ def fake_env(monkeypatch, tmp_path):
     for var in ("MODEL_SMART", "MODEL_FAST", "LLM_THINKING"):
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()   # get_settings() is lru_cached; reset so each test reads fresh env
+    # Week 3: code that asks for the real embedder (e.g. the CLI) gets fake_embed instead,
+    # so no test ever downloads or loads the fastembed model.
+    monkeypatch.setattr("researchops.tools.chunks.fastembed_embedder", lambda: fake_embed)
     yield
     get_settings.cache_clear()
 

@@ -4,7 +4,7 @@ from functools import partial
 
 from langgraph.graph import END, START, StateGraph
 
-from fakes import FakeGateway, FakeSearch
+from fakes import FakeGateway, FakeSearch, fake_embed
 from researchops.agents.planner import planner
 from researchops.agents.researcher import fan_out, researcher
 from researchops.graph.deps import Deps
@@ -16,7 +16,7 @@ PLAN = {"subtasks": [{"id": i, "question": q, "why": "needed"} for i, q in SUBTA
 
 
 def research_graph(gw, search):
-    deps = Deps(gw=gw, search_client=search)
+    deps = Deps(gw=gw, embed=fake_embed, search_client=search)
     g = StateGraph(ResearchState)
     g.add_node("planner", partial(planner, deps=deps))
     g.add_node("researcher", partial(researcher, deps=deps))

@@ -1,4 +1,5 @@
 # tests/fakes.py  (Week 1, grows with the project) — no API calls, no cost
+import asyncio
 import re
 import zlib
 
@@ -11,11 +12,13 @@ class FakeGateway:
     """Drop-in replacement for LLMGateway in tests.
     texts:      task -> reply text            (for complete / stream)
     structured: schema name -> dict, or a function(user_text) -> dict
-    fail_on:    text snippets; a call whose user text contains one raises RuntimeError"""
+    fail_on:    text snippets; a call whose user text contains one raises RuntimeError
+    delay:      seconds each structured call waits (Week 3: lets parallel calls overlap)"""
 
-    def __init__(self, texts=None, structured=None, fail_on=()):
+    def __init__(self, texts=None, structured=None, fail_on=(), delay=0.0):
         self.texts, self.structured, self.calls = texts or {}, structured or {}, []
-        self.fail_on = tuple(fail_on)
+        self.fail_on, self.delay = tuple(fail_on), delay
+        self.in_flight = self.peak_in_flight = 0   # most structured calls running at once
         self.usage = []          # same shape as LLMGateway.usage (D5)
         self.max_tokens = []     # (agent, max_tokens) per call, to check each agent's limit
 
@@ -39,6 +42,12 @@ class FakeGateway:
     async def complete_structured(self, *, task, agent, system, user, schema, **kw):
         self.calls.append((task, agent, user))
         self.max_tokens.append((agent, kw.get("max_tokens", 1024)))
+        self.in_flight += 1
+        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+        try:
+            await asyncio.sleep(self.delay)
+        finally:
+            self.in_flight -= 1
         self._maybe_fail(user)
         self._result(task, agent)    # record usage like a real structured call
         value = self.structured[schema.__name__]

@@ -4,7 +4,7 @@ from functools import partial
 
 from langgraph.graph import END, START, StateGraph
 
-from fakes import FakeGateway
+from fakes import FakeGateway, fake_embed
 from researchops.agents.planner import planner
 from researchops.graph.deps import MAX_SUBTASKS, Deps
 from researchops.graph.state import ResearchState
@@ -19,7 +19,7 @@ def plan_of(n):
 
 def one_node_graph(gw):
     g = StateGraph(ResearchState)
-    g.add_node("planner", partial(planner, deps=Deps(gw=gw)))   # deps bound, as in S2.5
+    g.add_node("planner", partial(planner, deps=Deps(gw=gw, embed=fake_embed)))   # deps bound, as in S2.5
     g.add_edge(START, "planner")
     g.add_edge("planner", END)
     return g.compile()
