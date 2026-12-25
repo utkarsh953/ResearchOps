@@ -8,7 +8,7 @@ How a question becomes a report. One section per week: each is a **snapshot of h
 | --- | --- | --- | --- | --- |
 | W1 | Fixed workflow: queries → parallel search → one write call | Gateway + router, parallel Tavily search, CLI, thinking off (D2), code-written source list (D3) | 2 | 10.8 s / $0.0014 |
 | W2 | Graph: planner → parallel researchers → analyst → writer | LangGraph state + reducers, `Send` fan-out, retries + backoff, concurrency cap, circuit breaker + fallback, usage tally and `-v` log (D5), D4 limits | 6–8 | 22.8 s / $0.0065 |
-| W3 | (planned) + claim extraction, verification against sources, one revision | | | |
+| W3 | Graph + fact-check: … → writer → extract_claims → verify → (revise, once) → finalize | Claim extraction (cap 40, D10), chunks + local embeddings, per-claim verify with code-checked quotes, failed verify = `not_found` (D8), revise once, Verification table, safe fetch built but unused (D9), always-on run log, before/after rates | 67–90 | 100.4 s / $0.0861 |
 
 Numbers: METRICS.md. Why things are the way they are: DECISIONS.md.
 
@@ -236,7 +236,194 @@ The analyst and writer each read about 10–12K input tokens, because both get t
 
 ---
 
+## Week 3: fact-checking
+
+**What changed since W2:** the writer's draft is no longer the end. Four new nodes check it:
+- `extract_claims` splits the draft into atomic claims.
+- `verify` checks each claim against the source text.
+- `revise` fixes the claims that failed, once.
+- `finalize` builds the whole report, ending with a Verification table.
+
+The model proposes each verdict, but **code checks that its quote really is in the source**. The CLI now streams the graph, so it keeps both verify rounds, and every run writes a full log file.
+
+### The graph, as LangGraph sees it
+
+Generated from the code (`graph/build.py`). `Deps` now also needs `embed`, so the Week 2 command becomes:
+
+```bash
+uv run python -c "from researchops.graph.build import build_graph; from researchops.graph.deps import Deps; print(build_graph(Deps(gw=None, embed=None)).get_graph().draw_mermaid())"
+```
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	planner(planner)
+	researcher(researcher)
+	analyst(analyst)
+	writer(writer)
+	extract_claims(extract_claims)
+	verify(verify)
+	revise(revise)
+	finalize(finalize)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> planner;
+	analyst --> writer;
+	extract_claims --> verify;
+	planner -.-> researcher;
+	researcher --> analyst;
+	revise --> extract_claims;
+	verify -.-> finalize;
+	verify -.-> revise;
+	writer --> extract_claims;
+	finalize --> __end__;
+	classDef default fill:#f2f0ff,color:#1a1a1a,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc,color:#1a1a1a
+
+```
+
+The graph has two conditional edges:
+- `fan_out` from the planner, unchanged since W2.
+- `after_verify`, a router function that goes to `revise` while claims are unsupported and the one allowed revision is unused, and to `finalize` otherwise.
+
+`revise → extract_claims` is the graph's first **loop**. It ends because `after_verify` counts `revisions` against `MAX_REVISIONS = 1`, and `RECURSION_LIMIT = 30` is the safety net behind it.
+
+### How a run flows (detailed)
+
+Steps 1–4 are unchanged from W2 (see above). This diagram starts at the writer.
+
+```mermaid
+flowchart TD
+    CLI["cli.py ask()<br/>Deps(gw, embed=fastembed)<br/>graph.astream(updates + values)"] --> W2["steps 1-4 as in W2<br/>planner, researchers, analyst"]
+    W2 --> W["writer<br/>task=write, 3000 tokens"]
+    W -- "draft" --> X
+
+    subgraph S5["extract_claims"]
+        X["task=extract, 4000 tokens<br/>LLM returns atomic claims + their [n]<br/>code keeps the first 40 (MAX_CLAIMS)<br/>counts the rest: claims_unchecked (D10)"]
+    end
+
+    X -- "claims" --> V0
+
+    subgraph S6["verify: all claims at the same time (asyncio.gather, max 4 in flight)"]
+        V0["SourceRegistry.chunks()<br/>each source's snippet split into<br/>800-char chunks, 150 overlap: S3#1, S3#2 ..."]
+        V0 --> V1["per claim: top_k(3) most similar chunks<br/>(local embeddings, cosine) as hints"]
+        V1 --> V2["task=verify, 400 tokens<br/>user = ALL chunks (the pack) + claim + hints<br/>LLM: label, chunk id, exact quote"]
+        V2 --> V3{"code: is the quote<br/>really in that chunk?"}
+        V3 -- "yes" --> VOK["keep the verdict"]
+        V3 -- "no / no such chunk" --> VNF["not_found (made-up quote)<br/>log: rejected quote + chunk text"]
+        V2 -- "call failed" --> VERR["not_found + WARNING (D8)"]
+    end
+
+    VOK & VNF & VERR -- "verdicts (overwrites the last round)" --> AV{{"after_verify<br/>(router, not a node)"}}
+    AV -- "some not supported<br/>and revisions = 0" --> RV["revise<br/>task=write (writer), 3000 tokens<br/>gets draft + ONLY the problem claims<br/>soften or delete, never add facts"]
+    RV -- "new draft, revisions = 1" --> X
+    AV -- "all supported, or<br/>the 1 revision is used" --> FIN["finalize (code only, no LLM)<br/>draft + Notes + Sources (D3)<br/>+ Verification table (one row per claim)"]
+    FIN -- "report" --> OUT["cli.py<br/>verify_rounds from the stream<br/>unsupported before / after"]
+    OUT --> F[("runs/id.md + .json + .log")]
+```
+
+How the pieces fit:
+
+- **Chunks and embeddings are only for hints.** The model always gets every chunk (the "pack"). The 3 most similar chunks, found with `fastembed` (BAAI/bge-small-en-v1.5, run locally, no API cost), are listed as "most similar" to point it at the likely evidence. Tests use `fake_embed`, so they never download the model.
+- **The LLM proposes, code disposes.** The model's word "supported" counts only if `quote_is_real` finds its quote, after ignoring case and whitespace, inside the chunk it named. In T3.6 this caught 19 of 172 claims in round 1.
+- **The pack goes with every claim,** about 10K tokens × 30–40 claims × 2 rounds. That's why the verifier is 91% of the cost. W5 moves the pack into a cached prefix.
+- **Sources are search snippets, not full pages (D9).** `tools/fetch.py` (SSRF-safe page fetching, T3.1) is built and tested, but nothing calls it until W5.
+- **The second verify overwrites `verdicts`.** The CLI keeps both rounds by watching the stream (`stream_mode=["updates", "values"]`), not by changing the state.
+
+### Inside verify: one claim
+
+```mermaid
+sequenceDiagram
+    participant V as verify (code)
+    participant E as embeddings (local)
+    participant G as LLMGateway
+    participant Q as quote_is_real (code)
+    V->>E: claim text vs all chunks
+    E-->>V: top 3 chunk ids (hints)
+    V->>G: task=verify: pack + claim + hints
+    G-->>V: Verdict(label, evidence_chunk_id, quote)
+    V->>V: claim_id = claim.id (code sets it, not the model)
+    V->>Q: is quote inside chunk[evidence_chunk_id]?
+    alt quote found (or the model said not_found)
+        Q-->>V: yes: keep the verdict
+    else quote missing, or no such chunk
+        Q-->>V: no: replace with not_found, log the rejected quote
+    end
+```
+
+### A real run, timed (2026-12-25, `beae0d41`, T3.6 Q5)
+
+From `runs/beae0d41.log` ("Is remote work better or worse for employee productivity?"). Time is seconds from the start of the run.
+
+```mermaid
+gantt
+    title One Week 3 run: 91.5 s, 75 LLM calls
+    dateFormat x
+    axisFormat %Ss
+    section W2 part
+    planner                       :p, 713, 4304
+    researchers x4 (parallel)     :r, 4305, 10452
+    analyst                       :a, 10453, 16304
+    writer                        :w, 16305, 24340
+    section Round 1
+    extract_claims (30 claims)    :x1, 24340, 30052
+    verify x30 (5 not supported)  :crit, v1, 30053, 53080
+    section Revise
+    revise                        :rv, 53082, 58927
+    section Round 2
+    extract_claims (35 claims)    :x2, 58928, 65099
+    verify x35 (3 not supported)  :crit, v2, 65100, 91473
+    section End
+    finalize (code)               :f, 91474, 91476
+```
+
+How to read it:
+
+- **The W2 part takes 24 s, the fact-check 67 s.** The two verify rounds alone take 49 s (red bars).
+- **Verify is slow because of the cap, not the model:** 30 claims, at most 4 calls in flight (`llm_max_concurrency`), about 3 s each, so about 8 waves of about 3 s. W5's caching makes each call cheaper; W6's verdict cache skips claims already checked.
+- **Revise ran because 5 of 30 claims were unsupported** (16.7%). Round 2 checks a new set of claims, extracted from the revised draft: 3 of 35 were unsupported (8.6%).
+
+| Agent | Calls | Input tokens | Output tokens | Est. cost |
+| --- | --- | --- | --- | --- |
+| planner | 1 | 591 | 479 | $0.0003 |
+| researcher | 4 | 9,413 | 3,056 | $0.0025 |
+| analyst | 1 | 11,479 | 1,265 | $0.0018 |
+| writer (write + revise) | 2 | 11,933 | 3,720 | $0.0031 |
+| verifier (2 extract + 65 verify) | 67 | 655,996 | 9,132 | $0.0702 |
+| **Total** | **75** | **689,412** | **17,652** | **$0.0778** |
+
+### What each new node does
+
+| Step | Node | Model task | Reads from state | Writes to state |
+| --- | --- | --- | --- | --- |
+| 5 | `extract_claims` | `extract` (verifier), 4000 tokens | `draft` | `claims` (at most 40), `claims_unchecked` |
+| 6 | `verify` | `verify` (verifier), 400 tokens, one call per claim | `claims`, `sources` | `verdicts` (one per claim, replacing the last round's) |
+| – | `after_verify` (routing, not a node) | – | `verdicts`, `revisions` | goes to `revise` or `finalize` |
+| 7 | `revise` | `write` (writer), 3000 tokens | `draft`, `claims`, `verdicts` | `draft`, `revisions` + 1 |
+| 8, 9 | `extract_claims`, `verify` again | as above | the revised `draft` | as above |
+| last | `finalize` | none (code only) | `draft`, `notes`, `sources`, `claims`, `verdicts`, `claims_unchecked` | `report` |
+| after | CLI | – | the stream + final state | `runs/<id>.md` (= `report`), `.json` (both rounds, rates, every claim), `.log` |
+
+### Rules the code enforces (new in W3)
+
+- **A verdict counts only with a real quote:** `supported` or `contradicted` needs a quote that code finds in the named chunk; otherwise it becomes `not_found`.
+- **Code sets the ids, not the model:** `claim_id` comes from the claim, and source numbers come from `SourceRegistry`.
+- **Hard limits:** `MAX_CLAIMS = 40` (the report says how many more were not checked, D10), `MAX_REVISIONS = 1`, fixed `max_tokens` for extract, verify and revise.
+- **One failed claim doesn't sink the run:** a verify call that fails after retries marks only that claim `not_found` (D8).
+- **Revise may only soften or delete,** never add facts. It sees only the problem claims.
+- **The report always ends with the Verification table,** one row per checked claim.
+- **Fetching a URL is SSRF-safe:** private, loopback and metadata addresses, non-HTTP schemes and redirects to them are blocked, and each redirect is checked again (T3.1). DNS rebinding is a known gap, fixed at the infrastructure level in W9.
+- **Every run leaves a full log** (`runs/<id>.log`, INFO and above, without `-v`), and secrets are never logged.
+
+---
+
 ## Coming next
 
-- **Week 3:** `writer → extract_claims → verify → (revise → extract_claims, max 1) → finalize`; sources split into chunks so each claim is checked against a quote; pages fetched safely.
-- **Week 6:** the writer streams its tokens.
+- **Week 4:** see inside every run (traces, cost per agent), score quality automatically on a fixed question set, block regressions in CI, and record which prompt and model version produced each result. Changes like the reviser's attribution habit (METRICS.md, W3) then show up in the scores, not only in the logs.
+- **Week 5:** a dollar budget per run, prompt caching for the verifier's pack, `fit_to_budget` to trim it, and a cascade that re-checks hard verdicts on the smart model (`verify_hard`). That's also when `_enrich` (full pages) is turned on: the plan has it in W3, but D9 moved it to W5.
+- **Week 6:** caching layers (search, page, verdict, whole question) and latency: the verdict cache skips claims already checked, and the writer streams its text.
