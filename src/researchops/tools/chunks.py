@@ -1,9 +1,12 @@
 # src/researchops/tools/chunks.py  (Week 3)
+import logging
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 
 import numpy as np
 from pydantic import BaseModel
+
+log = logging.getLogger(__name__)
 
 
 class Chunk(BaseModel):
@@ -43,5 +46,7 @@ def top_k(claim: str, chunks: list[Chunk], embed: Embedder, k: int = 3) -> list[
 def fastembed_embedder() -> Embedder:
     """The real embedder: small local model, no API cost (downloads ~70 MB once)."""
     from fastembed import TextEmbedding
+    # Not in S3.3: say what is happening; the first time this downloads the model.
+    log.info("loading embedding model BAAI/bge-small-en-v1.5 (first run downloads ~70 MB)")
     model = TextEmbedding("BAAI/bge-small-en-v1.5")
     return lambda texts: np.array(list(model.embed(list(texts))))

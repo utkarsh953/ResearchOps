@@ -1,4 +1,4 @@
-"""T3.2 claim extraction and T3.4 verification with FakeGateway (no API calls). The @node
+"""T3.2 claim extraction, T3.4 verification and T3.5 revise/finalize with FakeGateway (no API calls). The @node
 wrapper reads the graph config, so each test runs its node in a one-node graph: START -> node -> END."""
 import re
 from functools import partial
@@ -10,8 +10,11 @@ from fakes import FakeGateway, fake_embed
 from researchops.agents.verifier import (
     EXTRACT_MAX_TOKENS,
     VERIFY_MAX_TOKENS,
+    after_verify,
     extract_claims,
+    finalize,
     quote_is_real,
+    verification_table,
     verify,
 )
 from researchops.graph.deps import MAX_CLAIMS, Deps
@@ -155,3 +158,46 @@ async def test_verdicts_run_in_parallel():
     verdicts = (await run_verify(gw, 5))["verdicts"]
     assert len(verdicts) == 5
     assert gw.peak_in_flight == 5      # all 5 calls were waiting at the same time, not one by one
+
+
+# --- T3.5: after_verify, the Verification table, finalize --------------------------------
+
+def verdicts(*labels):
+    return [Verdict(claim_id=f"c{i}", label=lab) for i, lab in enumerate(labels, 1)]
+
+
+@pytest.mark.parametrize("labels, revisions, nxt", [
+    (("supported", "not_found"), 0, "revise"),          # a problem, not revised yet
+    (("supported", "contradicted"), 0, "revise"),
+    (("supported", "not_found"), 1, "finalize"),        # a problem, but the 1 revision is used
+    (("supported", "supported"), 0, "finalize"),        # nothing to fix
+    ((), 0, "finalize"),                                # no claims at all
+])
+def test_after_verify(labels, revisions, nxt):
+    assert after_verify({"verdicts": verdicts(*labels), "revisions": revisions}) == nxt
+
+
+def test_verification_table_rows_and_escaping():
+    cs = [Claim(id="c1", text="Haiku costs $0.10 | per 1M\ntokens.", cited_sources=[1, 3]),
+          Claim(id="c2", text="Paris is sunny.")]
+    vs = [Verdict(claim_id="c1", label="supported", evidence_chunk_id="S1#1", quote="costs $0.10")]
+    table = verification_table(cs, vs)
+    assert "2 claims checked against the sources: 1 not_found, 1 supported." in table
+    assert "| c1 | Haiku costs $0.10 \\| per 1M tokens. | supported (S1#1) | [1][3] |" in table
+    assert table.endswith("| c2 | Paris is sunny. | not_found | - |")    # no verdict -> not_found
+
+
+async def test_finalize_report_order_ends_with_table_and_emits_done():
+    state = {"draft": "# Report\nHaiku is cheap [1].", "sources": SOURCES, "notes": ["t2 failed"],
+             "claims": [Claim(id="c1", text="Haiku is cheap.", cited_sources=[1])],
+             "verdicts": [Verdict(claim_id="c1", label="supported", evidence_chunk_id="S1#1",
+                                  quote="costs $0.10")]}
+    graph = one_node_graph(FakeGateway(), finalize)
+    events = [e async for e in graph.astream(state, stream_mode="custom")]
+    report = (await graph.ainvoke(state))["report"]
+
+    parts = ["# Report\nHaiku is cheap [1].", "## Notes\n\n- t2 failed", "## Sources\n\n[1] A",
+             "## Verification"]
+    assert [report.index(p) for p in parts] == sorted(report.index(p) for p in parts)   # in order
+    assert report.endswith("| c1 | Haiku is cheap. | supported (S1#1) | [1] |")
+    assert events == [{"type": "done"}]

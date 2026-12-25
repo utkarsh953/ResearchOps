@@ -5,7 +5,7 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from fakes import FakeGateway, FakeSearch
+from fakes import FACT_CHECK_OK, FakeGateway, FakeSearch
 from researchops.cli import app
 
 PLAN = {"subtasks": [{"id": f"t{i}", "question": f"sub-question {i}", "why": "needed"}
@@ -14,7 +14,7 @@ PLAN = {"subtasks": [{"id": f"t{i}", "question": f"sub-question {i}", "why": "ne
 
 def test_ask_runs_the_graph_and_saves_run_files(monkeypatch):
     fake_gw = FakeGateway(texts={"write": "# Report\nmRNA works like this [1]."},
-                          structured={"Plan": PLAN})
+                          structured={"Plan": PLAN, **FACT_CHECK_OK})
     # Swap the two places that would create real (paid) clients.
     monkeypatch.setattr("researchops.llm.gateway.LLMGateway", lambda: fake_gw)
     monkeypatch.setattr("researchops.tools.search.tavily", lambda: FakeSearch())
@@ -24,27 +24,37 @@ def test_ask_runs_the_graph_and_saves_run_files(monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "mRNA works like this [1]." in result.output
-    # The graph ran, not baseline(): planner, 3 researchers, analyst, writer.
-    assert [task for task, _, _ in fake_gw.calls] == ["plan"] + ["summarise"] * 3 + ["analyse", "write"]
+    # The graph ran, not baseline(): planner, 3 researchers, analyst, writer, then the fact-check
+    # (2 claims, both supported -> no revise).
+    assert [task for task, _, _ in fake_gw.calls] == \
+        ["plan"] + ["summarise"] * 3 + ["analyse", "write", "extract", "verify", "verify"]
 
     [md] = Path("runs").glob("*.md")
     saved = md.read_text(encoding="utf-8")
     assert saved.startswith("# Report\nmRNA works like this [1].\n\n## Sources\n\n[1] ")
     assert saved.count("https://example.org/") == 6     # 3 subtasks x 2 fake results (D3 list)
+    # T3.5: the report ENDS with the Verification table, after the sources.
+    assert saved.index("## Sources") < saved.index("## Verification")
+    assert saved.endswith("| c2 | The sky is blue. | supported (S1#1) | [1] |")
     stats = json.loads(md.with_suffix(".json").read_text())
     assert stats["question"] == "How do mRNA vaccines work?"
     assert stats["sources"] == 6 and stats["subtasks"] == 3 and stats["failed_subtasks"] == []
     assert stats["seconds"] >= 0
     # T2.6 / D5: totals over ALL calls, per agent, and the findings themselves.
     u = stats["usage"]
-    assert u["calls"] == 6 and (u["in_tokens"], u["out_tokens"]) == (60, 60)   # FakeGateway: 10/10
+    assert u["calls"] == 9 and (u["in_tokens"], u["out_tokens"]) == (90, 90)   # FakeGateway: 10/10
     assert {a: v["calls"] for a, v in u["by_agent"].items()} == \
-        {"planner": 1, "researcher": 3, "analyst": 1, "writer": 1}
+        {"planner": 1, "researcher": 3, "analyst": 1, "writer": 1, "verifier": 3}
     assert u["cut_offs"] == []
     assert [f["subtask_id"] for f in stats["findings"]] == ["t1", "t2", "t3"]
     assert stats["findings"][0] == {"subtask_id": "t1", "question": "sub-question 1", "error": None,
                                     "sources": 2, "summary": "fake summarise"}
     assert "'cut_offs': 0" in result.output       # short summary on screen, details in .json
+    # T3.5: claims with their verdicts, in the .json too.
+    assert stats["revisions"] == 0 and stats["verdicts"] == {"supported": 2}
+    assert stats["claims"][1] == {"id": "c2", "text": "The sky is blue.", "cited_sources": [1],
+                                  "label": "supported", "evidence_chunk_id": "S1#1",
+                                  "quote": "The sky is blue."}
 
 
 def test_usage_summary_totals_and_cut_offs():
@@ -63,7 +73,7 @@ def test_usage_summary_totals_and_cut_offs():
 
 
 def test_verbose_flag_logs_each_step(monkeypatch, caplog):
-    fake_gw = FakeGateway(texts={"write": "# Report"}, structured={"Plan": PLAN})
+    fake_gw = FakeGateway(texts={"write": "# Report"}, structured={"Plan": PLAN, **FACT_CHECK_OK})
     monkeypatch.setattr("researchops.llm.gateway.LLMGateway", lambda: fake_gw)
     monkeypatch.setattr("researchops.tools.search.tavily", lambda: FakeSearch())
     with caplog.at_level("INFO"):
@@ -74,3 +84,22 @@ def test_verbose_flag_logs_each_step(monkeypatch, caplog):
                  "step 2 ▶ researcher (t1)", "researcher t2: search found 2 sources",
                  "analyst: 3 findings ok, failed none; 6 sources", "step 4 ✔ writer"):
         assert line in log
+
+
+def test_log_file_has_the_whole_run_even_without_verbose(monkeypatch):
+    # T3.5: runs/<id>.log always gets every step at INFO; -v only changes what stderr shows.
+    fake_gw = FakeGateway(texts={"write": "# Report"}, structured={"Plan": PLAN, **FACT_CHECK_OK})
+    monkeypatch.setattr("researchops.llm.gateway.LLMGateway", lambda: fake_gw)
+    monkeypatch.setattr("researchops.tools.search.tavily", lambda: FakeSearch())
+    result = CliRunner().invoke(app, ["ask", "How do mRNA vaccines work?"])
+    assert result.exit_code == 0, result.output
+    [log_path] = Path("runs").glob("*.log")
+    log = log_path.read_text(encoding="utf-8")
+    for line in ("started: 'How do mRNA vaccines work?'", "models: smart=",
+                 "step 1 ▶ planner", "fan_out: sending 3 researchers", "step 4 ✔ writer",
+                 "extract_claims: draft of 8 chars -> 2 claims", "claim c2 cites [1]: The sky is blue.",
+                 "verify: 2 claims, 6 sources -> 6 chunks", "verify c1: supported in S1#1, quote checked",
+                 "after_verify: 0 of 2 claims not supported", "-> finalize",
+                 "finalize: report", "finished in", "final verdicts {'supported': 2}"):
+        assert line in log, line
+    assert "test-anthropic" not in log and "test-tavily" not in log     # never the keys

@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import typer
@@ -44,43 +45,98 @@ def usage_summary(usage: list[dict]) -> dict:
             "models": sorted({u["model"] for u in usage})}
 
 
-def setup_logging(verbose: bool) -> None:
-    # Not in the plan: `-v` shows each graph step and LLM call on stderr (the report stays on
-    # stdout). HTTP libraries stay at WARNING so their per-request lines don't drown ours.
-    fmt = "%(asctime)s.%(msecs)03d %(levelname)-7s %(name)-28s %(message)s"
-    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format=fmt,
-                        datefmt="%H:%M:%S")
-    for noisy in ("httpx", "httpx2", "httpcore", "anthropic"):
+_OUR_HANDLER = "researchops"     # tag on the handlers setup_logging adds, so it can replace them
+
+
+def setup_logging(verbose: bool, log_file: Path | None = None) -> logging.FileHandler | None:
+    """Not in the plan. Two outputs (T3.5):
+    - stderr: every step and LLM call with -v, otherwise only WARNINGs (the report stays on stdout);
+    - log_file: ALWAYS everything at INFO, so a run can be read back afterwards.
+    HTTP libraries stay at WARNING so their per-request lines don't drown ours."""
+    fmt = logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)-7s %(name)-28s %(message)s",
+                            datefmt="%H:%M:%S")
+    root = logging.getLogger()
+    for h in [h for h in root.handlers if h.get_name() == _OUR_HANDLER]:
+        root.removeHandler(h)          # a second ask() in the same process doesn't log twice
+        h.close()
+    root.setLevel(logging.INFO)
+    screen = logging.StreamHandler()   # stderr
+    screen.setLevel(logging.INFO if verbose else logging.WARNING)
+    handlers: list[logging.Handler] = [screen]
+    file = None
+    if log_file is not None:
+        file = logging.FileHandler(log_file, encoding="utf-8")
+        file.setLevel(logging.INFO)
+        handlers.append(file)
+    for h in handlers:
+        h.set_name(_OUR_HANDLER)
+        h.setFormatter(fmt)
+        root.addHandler(h)
+    for noisy in ("httpx", "httpx2", "httpcore", "anthropic", "fastembed", "huggingface_hub"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    return file
 
 
 @app.command()
 def ask(question: str,
         verbose: bool = typer.Option(False, "--verbose", "-v", help="Show each step as it runs.")):
-    """researchops ask "How do mRNA vaccines work?" [-v]"""
-    setup_logging(verbose)
-    from researchops.llm.gateway import LLMGateway
-    from researchops.tools.search import sources_section
+    """researchops ask "How do mRNA vaccines work?" [-v]   (full log always in runs/<id>.log)"""
     run_id = uuid.uuid4().hex[:8]
-    gw = LLMGateway()
-    t0 = time.perf_counter()
-    final = asyncio.run(run_graph(question, run_id, gw))
-    # D3: code appends the numbered [n] -> URL list, the same numbering the writer saw.
-    text = final["draft"] + sources_section(final["sources"])
-    usage = usage_summary(gw.usage)
-    questions = {t.id: t.question for t in final["plan"].subtasks}
-    stats = {"question": question, "seconds": round(time.perf_counter() - t0, 2),
-             "sources": len(final["sources"]), "subtasks": len(final["plan"].subtasks),
-             "failed_subtasks": [f.subtask_id for f in final["findings"] if f.error],
-             "usage": usage,
-             # D5: what each researcher found, so a cut-off summary can be seen, not just counted.
-             "findings": [{"subtask_id": f.subtask_id, "question": questions.get(f.subtask_id),
-                           "error": f.error, "sources": len(f.sources), "summary": f.summary}
-                          for f in sorted(final["findings"], key=lambda f: f.subtask_id)]}
     Path("runs").mkdir(exist_ok=True)
-    Path(f"runs/{run_id}.md").write_text(text, encoding="utf-8")
-    Path(f"runs/{run_id}.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
-    short = {k: stats[k] for k in ("seconds", "sources", "subtasks", "failed_subtasks")}
+    log_path = Path(f"runs/{run_id}.log")
+    log_file = setup_logging(verbose, log_path)
+    log = logging.getLogger("researchops.cli")
+    from researchops.config import get_settings
+    from researchops.llm.gateway import LLMGateway
+    s = get_settings()
+    log.info("run %s started: %r", run_id, question)
+    log.info("models: smart=%s fast=%s, thinking %s, max %d LLM calls in flight",
+             s.model_smart, s.model_fast, "on" if s.llm_thinking else "off", s.llm_max_concurrency)
+    try:
+        gw = LLMGateway()
+        t0 = time.perf_counter()
+        final = asyncio.run(run_graph(question, run_id, gw))
+        seconds = round(time.perf_counter() - t0, 2)
+        # T3.5: finalize built the whole report: draft + notes + sources (D3) + Verification table.
+        text = final["report"]
+        usage = usage_summary(gw.usage)
+        questions = {t.id: t.question for t in final["plan"].subtasks}
+        verdict_of = {v.claim_id: v for v in final.get("verdicts", [])}
+        stats = {"question": question, "seconds": seconds,
+                 "sources": len(final["sources"]), "subtasks": len(final["plan"].subtasks),
+                 "failed_subtasks": [f.subtask_id for f in final["findings"] if f.error],
+                 "revisions": final.get("revisions", 0),
+                 "verdicts": dict(Counter(v.label for v in final.get("verdicts", []))),
+                 "usage": usage,
+                 # D5: what each researcher found, so a cut-off summary can be seen, not just counted.
+                 "findings": [{"subtask_id": f.subtask_id, "question": questions.get(f.subtask_id),
+                               "error": f.error, "sources": len(f.sources), "summary": f.summary}
+                              for f in sorted(final["findings"], key=lambda f: f.subtask_id)],
+                 # T3.5: every final claim with its verdict (the same rows as the report's table).
+                 "claims": [{"id": c.id, "text": c.text, "cited_sources": c.cited_sources,
+                             **(verdict_of[c.id].model_dump(exclude={"claim_id"})
+                                if c.id in verdict_of else {"label": "not_found"})}
+                            for c in final.get("claims", [])]}
+        Path(f"runs/{run_id}.md").write_text(text, encoding="utf-8")
+        Path(f"runs/{run_id}.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        log.info("run %s finished in %.2fs: %d LLM calls, %d in / %d out tokens, %d cut off",
+                 run_id, seconds, usage["calls"], usage["in_tokens"], usage["out_tokens"],
+                 len(usage["cut_offs"]))
+        for agent, a in usage["by_agent"].items():
+            log.info("  %-10s %2d calls  %6d in  %5d out  %d cut off",
+                     agent, a["calls"], a["in"], a["out"], a["cut_off"])
+        log.info("final verdicts %s after %d revision(s); saved runs/%s.md and .json",
+                 stats["verdicts"], stats["revisions"], run_id)
+    except Exception:
+        log.exception("run %s failed", run_id)     # the traceback goes into the log file too
+        raise
+    finally:
+        if log_file is not None:
+            logging.getLogger().removeHandler(log_file)
+            log_file.close()
+    short = {k: stats[k] for k in ("seconds", "sources", "subtasks", "failed_subtasks",
+                                   "revisions", "verdicts")}
     short |= {"in_tokens": usage["in_tokens"], "out_tokens": usage["out_tokens"],
               "cut_offs": len(usage["cut_offs"])}
-    typer.echo(f"{text}\n\n---\n{short}  (saved runs/{run_id}.md, details in .json)")
+    typer.echo(f"{text}\n\n---\n{short}\n(saved runs/{run_id}.md, details in .json, "
+               f"full log in .log)")

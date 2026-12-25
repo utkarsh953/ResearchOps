@@ -1,14 +1,16 @@
-# src/researchops/agents/verifier.py  (Week 3: T3.2 extract claims, T3.4 verify; T3.5 revise, finalize)
+# src/researchops/agents/verifier.py  (Week 3: T3.2 extract claims, T3.4 verify, T3.5 revise + finalize)
 import asyncio
 import logging
 from collections import Counter
 
+from langgraph.config import get_stream_writer
 from pydantic import BaseModel
 
-from researchops.graph.deps import MAX_CLAIMS, Deps, node
+from researchops.graph.deps import MAX_CLAIMS, MAX_REVISIONS, Deps, node
 from researchops.graph.sources import SourceRegistry
 from researchops.graph.state import Claim, ResearchState, Verdict
 from researchops.tools.chunks import Chunk, top_k
+from researchops.tools.search import sources_section
 
 log = logging.getLogger(__name__)
 
@@ -29,12 +31,24 @@ async def extract_claims(state: ResearchState, deps: Deps) -> dict:
     out = await deps.gw.complete_structured(
         task="extract", agent="verifier", system=EXTRACT_SYSTEM, user=state["draft"],
         schema=Claims, max_tokens=EXTRACT_MAX_TOKENS)
-    # Not in S3.2: log the count, and say so when code cut the list.
+    # Not in S3.2: log the count (say so when code cut the list) and every claim kept.
+    which = "revised draft" if state.get("revisions") else "draft"
     if len(out.claims) > MAX_CLAIMS:
-        log.info("extract_claims: model returned %d claims, cut to %d", len(out.claims), MAX_CLAIMS)
+        log.info("extract_claims: %s of %d chars -> model returned %d claims, cut to %d",
+                 which, len(state["draft"]), len(out.claims), MAX_CLAIMS)
     else:
-        log.info("extract_claims: %d claims", len(out.claims))
-    return {"claims": out.claims[:MAX_CLAIMS]}   # code enforces the limit, not the prompt
+        log.info("extract_claims: %s of %d chars -> %d claims",
+                 which, len(state["draft"]), len(out.claims))
+    claims = out.claims[:MAX_CLAIMS]             # code enforces the limit, not the prompt
+    for c in claims:
+        log.info("  claim %s cites %s: %s", c.id, c.cited_sources or "nothing", _short(c.text))
+    return {"claims": claims}
+
+
+def _short(text: str, n: int = 110) -> str:
+    """One line, at most n characters: claim texts in logs (the full text is in the report)."""
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n - 1] + "…"
 
 
 # --- T3.4: verify each claim (S3.4) ------------------------------------------------------
@@ -69,6 +83,8 @@ async def verify(state: ResearchState, deps: Deps) -> dict:
     chunks = SourceRegistry(state["sources"]).chunks()
     by_id = {c.chunk_id: c for c in chunks}
     pack = format_pack(chunks)
+    log.info("verify: %d claims, %d sources -> %d chunks, pack %d chars (sent with every claim)",
+             len(state["claims"]), len(state["sources"]), len(chunks), len(pack))
 
     async def _verify_one(claim: Claim) -> Verdict:
         hints = ", ".join(c.chunk_id for c in top_k(claim.text, chunks, deps.embed, k=3))
@@ -86,12 +102,89 @@ async def verify(state: ResearchState, deps: Deps) -> dict:
         # and W6 a verdict cache.
         v.claim_id = claim.id                                   # code sets the id, not the model
         if not quote_is_real(v, by_id):
-            log.info("verify: claim %s said %s but the quote is not in %s, downgraded to not_found",
-                     claim.id, v.label, v.evidence_chunk_id)
-            v = Verdict(claim_id=claim.id, label="not_found")   # made-up quote
+            log.info("  verify %s: model said %s in %s, but code did not find the quote there "
+                     "-> not_found (hints %s)", claim.id, v.label, v.evidence_chunk_id, hints)
+            return Verdict(claim_id=claim.id, label="not_found")   # made-up quote
+        where = f" in {v.evidence_chunk_id}, quote checked" if v.label != "not_found" else ""
+        log.info("  verify %s: %s%s (hints %s)", claim.id, v.label, where, hints)
         return v
 
     verdicts = await asyncio.gather(*(_verify_one(c) for c in state["claims"]))   # in parallel
-    log.info("verify: %d claims against %d chunks: %s", len(verdicts), len(chunks),
-             dict(Counter(v.label for v in verdicts)))
+    log.info("verify: result %s", dict(Counter(v.label for v in verdicts)))
     return {"verdicts": list(verdicts)}
+
+
+# --- T3.5: revise once, then finalize (S3.5) ---------------------------------------------
+
+def after_verify(state: ResearchState) -> str:
+    """Router (not a node): reads state, names the next node. The revisions counter is what
+    makes the loop run at most MAX_REVISIONS times: code enforces it, not the prompt."""
+    bad = [v for v in state["verdicts"] if v.label != "supported"]
+    revisions = state.get("revisions", 0)
+    nxt = "finalize" if not bad or revisions >= MAX_REVISIONS else "revise"
+    # Not in S3.5: log the decision and why.
+    log.info("after_verify: %d of %d claims not supported, revisions so far %d (max %d) -> %s",
+             len(bad), len(state["verdicts"]), revisions, MAX_REVISIONS, nxt)
+    return nxt
+
+
+# Not in the plan word for word: S3.5 only says what REVISE_SYSTEM must do.
+# The last sentence keeps D3 (code adds the source list).
+REVISE_SYSTEM = """You revise a research report. You get the report and a list of problem
+claims that could not be verified against the sources (not_found) or that the sources
+contradict (contradicted). For each listed claim: rewrite it so it matches the sources,
+soften it, or delete it. Never add new facts. Keep every other sentence and all [n]
+citations as they are. Return the whole revised report in Markdown.
+Do not write a list of sources at the end; it is added for you."""
+REVISE_MAX_TOKENS = 3000
+
+
+@node
+async def revise(state: ResearchState, deps: Deps) -> dict:
+    text = {c.id: c.text for c in state["claims"]}
+    problems = "\n".join(f"- ({v.label}) {text.get(v.claim_id, v.claim_id)}"
+                         for v in state["verdicts"] if v.label != "supported")
+    log.info("revise: asking the writer to fix %d problem claims: %s", problems.count("\n") + 1,
+             ", ".join(v.claim_id for v in state["verdicts"] if v.label != "supported"))
+    r = await deps.gw.complete(task="write", agent="writer", system=REVISE_SYSTEM,
+                               user=f"Report:\n{state['draft']}\n\nProblem claims:\n{problems}",
+                               max_tokens=REVISE_MAX_TOKENS)
+    log.info("revise: draft %d chars -> %d chars; claims will be extracted and verified again",
+             len(state["draft"]), len(r.text))
+    return {"draft": r.text, "revisions": state.get("revisions", 0) + 1}
+
+
+def _cell(text: str) -> str:
+    """Make text safe inside a Markdown table cell: one line, '|' escaped."""
+    return " ".join(text.split()).replace("|", "\\|")
+
+
+def verification_table(claims: list[Claim], verdicts: list[Verdict]) -> str:
+    by_claim = {v.claim_id: v for v in verdicts}
+    rows = []
+    for c in claims:
+        v = by_claim.get(c.id) or Verdict(claim_id=c.id, label="not_found")
+        label = f"{v.label} ({v.evidence_chunk_id})" if v.evidence_chunk_id else v.label
+        cites = "".join(f"[{n}]" for n in c.cited_sources) or "-"
+        rows.append(f"| {c.id} | {_cell(c.text)} | {label} | {cites} |")
+    counts = Counter((by_claim.get(c.id) or Verdict(claim_id=c.id, label="not_found")).label
+                     for c in claims)
+    summary = ", ".join(f"{n} {label}" for label, n in sorted(counts.items())) or "no claims"
+    return ("\n\n## Verification\n\n"
+            f"{len(claims)} claims checked against the sources: {summary}.\n\n"
+            "| # | Claim | Verdict | Sources |\n| --- | --- | --- | --- |\n" + "\n".join(rows))
+
+
+@node
+async def finalize(state: ResearchState, deps: Deps) -> dict:
+    """Code only, no LLM: draft + notes + sources (D3) + Verification table, which ends the report."""
+    notes = state.get("notes") or []
+    report = (state["draft"]
+              + ("\n\n## Notes\n\n" + "\n".join(f"- {n}" for n in notes) if notes else "")
+              + sources_section(state["sources"])
+              + verification_table(state.get("claims", []), state.get("verdicts", [])))
+    log.info("finalize: report %d chars, %d notes, %d sources, verification table with %d rows, "
+             "revisions %d", len(report), len(notes), len(state["sources"]),
+             len(state.get("claims", [])), state.get("revisions", 0))
+    get_stream_writer()({"type": "done"})
+    return {"report": report}

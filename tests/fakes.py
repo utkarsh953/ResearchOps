@@ -79,3 +79,13 @@ def fake_embed(texts, dim: int = 512) -> np.ndarray:
         for word in re.findall(r"[a-z0-9]+", text.lower()):
             vecs[row, zlib.crc32(word.encode()) % dim] += 1
     return vecs
+
+
+# Week 3: fake fact-check answers for graph-level tests. FakeSearch content always contains
+# "The sky is blue.", so this quote really is in chunk S1#1 and survives quote_is_real.
+FACT_CHECK_OK = {
+    "Claims": {"claims": [{"id": "c1", "text": "A is true.", "cited_sources": [1]},
+                          {"id": "c2", "text": "The sky is blue.", "cited_sources": [1]}]},
+    "Verdict": {"claim_id": "x", "label": "supported", "evidence_chunk_id": "S1#1",
+                "quote": "The sky is blue."},
+}
