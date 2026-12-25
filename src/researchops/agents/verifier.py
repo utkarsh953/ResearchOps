@@ -33,16 +33,20 @@ async def extract_claims(state: ResearchState, deps: Deps) -> dict:
         schema=Claims, max_tokens=EXTRACT_MAX_TOKENS)
     # Not in S3.2: log the count (say so when code cut the list) and every claim kept.
     which = "revised draft" if state.get("revisions") else "draft"
-    if len(out.claims) > MAX_CLAIMS:
-        log.info("extract_claims: %s of %d chars -> model returned %d claims, cut to %d",
-                 which, len(state["draft"]), len(out.claims), MAX_CLAIMS)
+    unchecked = max(0, len(out.claims) - MAX_CLAIMS)
+    if unchecked:
+        # WARNING, not INFO (T3.6, D10): these claims stay in the report without a verdict.
+        log.warning("extract_claims: %s of %d chars -> model returned %d claims, cut to %d: "
+                    "%d claims stay in the report unchecked",
+                    which, len(state["draft"]), len(out.claims), MAX_CLAIMS, unchecked)
     else:
         log.info("extract_claims: %s of %d chars -> %d claims",
                  which, len(state["draft"]), len(out.claims))
     claims = out.claims[:MAX_CLAIMS]             # code enforces the limit, not the prompt
     for c in claims:
         log.info("  claim %s cites %s: %s", c.id, c.cited_sources or "nothing", _short(c.text))
-    return {"claims": claims}
+    # Overwritten each round, so after a revise it counts the revised report only (D10).
+    return {"claims": claims, "claims_unchecked": unchecked}
 
 
 def _short(text: str, n: int = 110) -> str:
@@ -104,6 +108,11 @@ async def verify(state: ResearchState, deps: Deps) -> dict:
         if not quote_is_real(v, by_id):
             log.info("  verify %s: model said %s in %s, but code did not find the quote there "
                      "-> not_found (hints %s)", claim.id, v.label, v.evidence_chunk_id, hints)
+            # Not in S3.4 (after T3.6): the rejected quote and the chunk it named, in full, so the
+            # log shows whether it was made up or a near-miss (a dash, a degree sign, a curly quote).
+            chunk = by_id.get(v.evidence_chunk_id or "")
+            log.info("    rejected quote: %r\n    chunk %s text: %r", v.quote, v.evidence_chunk_id,
+                     chunk.text if chunk else "(no such chunk)")
             return Verdict(claim_id=claim.id, label="not_found")   # made-up quote
         where = f" in {v.evidence_chunk_id}, quote checked" if v.label != "not_found" else ""
         log.info("  verify %s: %s%s (hints %s)", claim.id, v.label, where, hints)
@@ -159,7 +168,7 @@ def _cell(text: str) -> str:
     return " ".join(text.split()).replace("|", "\\|")
 
 
-def verification_table(claims: list[Claim], verdicts: list[Verdict]) -> str:
+def verification_table(claims: list[Claim], verdicts: list[Verdict], unchecked: int = 0) -> str:
     by_claim = {v.claim_id: v for v in verdicts}
     rows = []
     for c in claims:
@@ -170,8 +179,12 @@ def verification_table(claims: list[Claim], verdicts: list[Verdict]) -> str:
     counts = Counter((by_claim.get(c.id) or Verdict(claim_id=c.id, label="not_found")).label
                      for c in claims)
     summary = ", ".join(f"{n} {label}" for label, n in sorted(counts.items())) or "no claims"
+    # T3.6 (D10): say so when the cap left claims without a verdict. It goes ABOVE the table,
+    # so the report still ends with the table (T3.5).
+    cut = (f" {unchecked} more claims in the report were not checked (limit {MAX_CLAIMS})."
+           if unchecked else "")
     return ("\n\n## Verification\n\n"
-            f"{len(claims)} claims checked against the sources: {summary}.\n\n"
+            f"{len(claims)} claims checked against the sources: {summary}.{cut}\n\n"
             "| # | Claim | Verdict | Sources |\n| --- | --- | --- | --- |\n" + "\n".join(rows))
 
 
@@ -182,9 +195,10 @@ async def finalize(state: ResearchState, deps: Deps) -> dict:
     report = (state["draft"]
               + ("\n\n## Notes\n\n" + "\n".join(f"- {n}" for n in notes) if notes else "")
               + sources_section(state["sources"])
-              + verification_table(state.get("claims", []), state.get("verdicts", [])))
-    log.info("finalize: report %d chars, %d notes, %d sources, verification table with %d rows, "
-             "revisions %d", len(report), len(notes), len(state["sources"]),
-             len(state.get("claims", [])), state.get("revisions", 0))
+              + verification_table(state.get("claims", []), state.get("verdicts", []),
+                                   state.get("claims_unchecked", 0)))
+    log.info("finalize: report %d chars, %d notes, %d sources, verification table with %d rows "
+             "(%d unchecked), revisions %d", len(report), len(notes), len(state["sources"]),
+             len(state.get("claims", [])), state.get("claims_unchecked", 0), state.get("revisions", 0))
     get_stream_writer()({"type": "done"})
     return {"report": report}

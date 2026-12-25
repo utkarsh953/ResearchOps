@@ -77,4 +77,20 @@ One entry per week (at least). Newest at the bottom.
 - **Options:** (a) as in S3.4: let it raise; (b) `gather(return_exceptions=True)` and skip the claim; (c) catch per claim, log a WARNING, mark the claim `not_found`.
 - **Choice:** (c). It works like a failed researcher (graceful degradation): the run continues, the verification table still has a row for every claim, and the WARNING names the claim.
 - **Trade-off:** a true claim whose call failed looks unsupported, so the reviser (T3.5) may soften or remove it. That's the safe direction: a report never keeps an unchecked claim as if it were checked. Rejected: (a) a 1-in-40 blip costs the whole run; (b) a claim without a verdict breaks the rule "every final claim has a verdict".
-- **Measured result:** tested with fakes (claim 2 of 3 fails → `supported`, `not_found`, `supported`, in claim order). Real failure rates come with T3.6.
+- **Measured result:** tested with fakes (claim 2 of 3 fails → `supported`, `not_found`, `supported`, in claim order). T3.6, 5 real runs: about 350 verify calls, 9 connection errors, all recovered by the gateway's retries; the fallback never triggered.
+
+### D9: In W3 the verifier checks claims against search snippets; full pages wait for W5 (W3, 2026-12-25)
+
+- **Context:** S2.3 has a Week 3 `_enrich` step that replaces the short Tavily snippet with the full page text (via the T3.1 safe fetch) for the top sources of each subtask. It isn't wired in yet (`Deps.fetch` is `None`), so the writer and the verifier both see only the snippets: about 1,100 characters per source, 23,282 characters for 20 sources in run `8a5c0dd0`.
+- **Options:** (a) turn `_enrich` on now; (b) keep snippets in W3 and turn it on in W5 with prompt caching and `fit_to_budget`.
+- **Choice:** (b). The evidence pack goes with every verify call (40 claims × up to 2 rounds). With 8 full pages at 12,000 characters each, the pack grows to about 110K characters (about 28K tokens), which comes to about 2.3M input tokens and roughly $0.25 a run without caching, against $0.09 with snippets. W5 caches the pack (identical for every claim) and trims it to a budget, which makes full pages affordable.
+- **Trade-off:** "supported" in W3 means "the search snippet says it". A claim that's true on the full page, but whose evidence the snippet cut off, comes back `not_found` and may be softened by the reviser. The writer saw the same snippets, so writer and verifier at least work from the same text.
+- **Measured result (T3.6, snippets):** packs of 23–28K characters, $0.0861 per run, of which the verifier is $0.0785 (91%); unsupported claims 23.8% before revision → 19.8% after, and every unsupported verdict was `not_found` (never `contradicted`). W5 repeats this with full pages: how many fewer `not_found`, at what cost.
+
+### D10: Say when the claim cap leaves claims unchecked (W3, 2026-12-25), not in S3.2/S3.5
+
+- **Context:** `extract_claims` keeps the first `MAX_CLAIMS` (40) claims. In run `8a5c0dd0` the model found 43 claims, then 42 in the revised draft. The extra claims stayed in the report with no verdict and no table row, and nothing said so. That breaks "every final claim has a verdict" without anyone noticing, and makes the measured unsupported rate look slightly better than it is.
+- **Options:** (a) as in the plan: cut silently; (b) raise `MAX_CLAIMS` (more verify calls, more cost); (c) keep the cap and report the cut.
+- **Choice:** (c). A new state field, `claims_unchecked`, is set by each extract round, so after a revise it counts the revised report. Its extract call logs a WARNING. The Verification section's summary line adds "N more claims in the report were not checked (limit 40)", and `runs/<id>.json` records the count. The line sits above the table, so the report still ends with the table (T3.5).
+- **Trade-off:** one more state field. The unchecked claims still aren't checked: the report only says so. Which claims get cut depends on the order the model lists them in.
+- **Measured result (T3.6):** 2 of 5 questions went over the cap: Q3 had 48 claims, then 45 after revision; Q4 had 44, then 42. The final reports say 5 and 2 claims were not checked. Without the note, these 7 claims would have looked checked.

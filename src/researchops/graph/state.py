@@ -48,6 +48,7 @@ class ResearchState(TypedDict, total=False):
     analysis: str
     draft: str
     claims: list[Claim]
+    claims_unchecked: int          # T3.6 (D10): claims the extractor found beyond MAX_CLAIMS
     verdicts: list[Verdict]
     revisions: int                 # Week 3: how many revise passes so far (max 1)
     report: str

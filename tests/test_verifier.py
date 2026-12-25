@@ -51,18 +51,24 @@ async def test_claims_come_back_with_their_citations():
     assert gw.max_tokens == [("verifier", EXTRACT_MAX_TOKENS)]
 
 
-async def test_claims_are_capped_at_max_claims():
+async def test_claims_are_capped_at_max_claims(caplog):
     gw = FakeGateway(structured={"Claims": claims_of(55)})
-    out = await one_node_graph(gw).ainvoke({"draft": DRAFT})
+    with caplog.at_level("WARNING"):
+        out = await one_node_graph(gw).ainvoke({"draft": DRAFT})
 
     assert MAX_CLAIMS == 40
     assert [c.id for c in out["claims"]] == [f"c{i}" for i in range(1, 41)]   # the first 40, in order
+    # T3.6 (D10): the 15 cut claims are counted and a WARNING says they stay unchecked.
+    assert out["claims_unchecked"] == 15
+    assert "15 claims stay in the report unchecked" in caplog.text
 
 
-async def test_exactly_max_claims_is_unchanged():
+async def test_exactly_max_claims_is_unchanged(caplog):
     gw = FakeGateway(structured={"Claims": claims_of(MAX_CLAIMS)})
-    out = await one_node_graph(gw).ainvoke({"draft": DRAFT})
+    with caplog.at_level("WARNING"):
+        out = await one_node_graph(gw).ainvoke({"draft": DRAFT})
     assert len(out["claims"]) == MAX_CLAIMS
+    assert out["claims_unchecked"] == 0 and "unchecked" not in caplog.text
 
 
 # --- T3.4: quote_is_real ----------------------------------------------------------------
@@ -127,19 +133,25 @@ async def test_real_quote_stays_supported_and_code_sets_claim_id():
     assert gw.max_tokens == [("verifier", VERIFY_MAX_TOKENS)]
 
 
-async def test_made_up_quote_is_downgraded_to_not_found():
+async def test_made_up_quote_is_downgraded_to_not_found(caplog):
     gw = FakeGateway(structured={"Verdict": verifier_says(
         c1={"label": "supported", "evidence_chunk_id": "S1#1", "quote": "costs $0.01 per million"})})
-    [v] = (await run_verify(gw, 1))["verdicts"]
+    with caplog.at_level("INFO"):
+        [v] = (await run_verify(gw, 1))["verdicts"]
     assert (v.claim_id, v.label, v.quote, v.evidence_chunk_id) == ("c1", "not_found", None, None)
+    # The log keeps the rejected quote and the chunk it named, to tell a fake from a near-miss.
+    assert "rejected quote: 'costs $0.01 per million'" in caplog.text
+    assert "chunk S1#1 text: '" in caplog.text
 
 
-async def test_missing_chunk_id_is_handled():
+async def test_missing_chunk_id_is_handled(caplog):
     gw = FakeGateway(structured={"Verdict": verifier_says(
         c1={"label": "contradicted", "evidence_chunk_id": "S9#9", "quote": "costs $0.10"},
         c2={"label": "supported", "quote": "costs $0.10"})})                  # no chunk id at all
-    verdicts = (await run_verify(gw, 2))["verdicts"]
+    with caplog.at_level("INFO"):
+        verdicts = (await run_verify(gw, 2))["verdicts"]
     assert [(v.claim_id, v.label) for v in verdicts] == [("c1", "not_found"), ("c2", "not_found")]
+    assert "chunk S9#9 text: '(no such chunk)'" in caplog.text and "chunk None text:" in caplog.text
 
 
 async def test_a_failed_call_marks_only_that_claim_not_found():      # D8
@@ -185,6 +197,16 @@ def test_verification_table_rows_and_escaping():
     assert "2 claims checked against the sources: 1 not_found, 1 supported." in table
     assert "| c1 | Haiku costs $0.10 \\| per 1M tokens. | supported (S1#1) | [1][3] |" in table
     assert table.endswith("| c2 | Paris is sunny. | not_found | - |")    # no verdict -> not_found
+    assert "not checked" not in table                                     # nothing was cut
+
+
+def test_verification_table_says_how_many_claims_were_not_checked():
+    # T3.6 (D10): the note sits in the summary line ABOVE the table, so the report still ends
+    # with the table's last row (T3.5).
+    table = verification_table([Claim(id="c1", text="Paris is sunny.")], [], unchecked=3)
+    assert ("1 claims checked against the sources: 1 not_found. "
+            "3 more claims in the report were not checked (limit 40).") in table
+    assert table.endswith("| c1 | Paris is sunny. | not_found | - |")
 
 
 async def test_finalize_report_order_ends_with_table_and_emits_done():

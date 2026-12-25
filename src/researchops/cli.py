@@ -19,13 +19,33 @@ def main():
     # `researchops ask "..."` would fail. An (empty) callback keeps `ask` a subcommand.
 
 
-async def run_graph(question: str, run_id: str, gw) -> dict:
+async def run_graph(question: str, run_id: str, gw) -> tuple[dict, list[dict]]:
+    """Returns (final state, one verdict count per verify round).
+    T3.6: astream instead of ainvoke. The second verify OVERWRITES state["verdicts"], so the
+    before-revision verdicts would be lost; streaming lets the CLI keep each round without
+    changing the graph. "updates" = what each node returned, as it finishes; "values" = the
+    whole state after each step, so the last one is what ainvoke would have returned."""
     from researchops.graph.build import RECURSION_LIMIT, build_graph
     from researchops.graph.deps import Deps
     from researchops.tools.chunks import fastembed_embedder
     graph = build_graph(Deps(gw=gw, embed=fastembed_embedder()))
-    return await graph.ainvoke({"run_id": run_id, "question": question, "findings": [], "notes": []},
-                               config={"recursion_limit": RECURSION_LIMIT})
+    final, rounds = {}, []
+    async for mode, chunk in graph.astream(
+            {"run_id": run_id, "question": question, "findings": [], "notes": []},
+            config={"recursion_limit": RECURSION_LIMIT}, stream_mode=["updates", "values"]):
+        if mode == "values":
+            final = chunk
+        elif "verify" in chunk:                        # {"verify": {"verdicts": [...]}}
+            rounds.append(verify_round((chunk["verify"] or {}).get("verdicts", [])))
+    return final, rounds
+
+
+def verify_round(verdicts: list) -> dict:
+    """T3.6: one round's counts and its unsupported-claim rate = (contradicted + not_found) / claims."""
+    n = Counter(v.label for v in verdicts)
+    rate = round((n["contradicted"] + n["not_found"]) / len(verdicts), 3) if verdicts else 0.0
+    return {"claims": len(verdicts), "supported": n["supported"], "contradicted": n["contradicted"],
+            "not_found": n["not_found"], "unsupported_rate": rate}
 
 
 def usage_summary(usage: list[dict]) -> dict:
@@ -95,7 +115,7 @@ def ask(question: str,
     try:
         gw = LLMGateway()
         t0 = time.perf_counter()
-        final = asyncio.run(run_graph(question, run_id, gw))
+        final, rounds = asyncio.run(run_graph(question, run_id, gw))
         seconds = round(time.perf_counter() - t0, 2)
         # T3.5: finalize built the whole report: draft + notes + sources (D3) + Verification table.
         text = final["report"]
@@ -107,6 +127,13 @@ def ask(question: str,
                  "failed_subtasks": [f.subtask_id for f in final["findings"] if f.error],
                  "revisions": final.get("revisions", 0),
                  "verdicts": dict(Counter(v.label for v in final.get("verdicts", []))),
+                 # T3.6: the rate before revision (round 1) and after (last round; the same
+                 # round when there was no revise). "After" counts the claims re-extracted from
+                 # the revised report, so it's a rate per report, not per claim.
+                 "verify_rounds": rounds,
+                 "unsupported_before": rounds[0]["unsupported_rate"] if rounds else None,
+                 "unsupported_after": rounds[-1]["unsupported_rate"] if rounds else None,
+                 "claims_unchecked": final.get("claims_unchecked", 0),     # D10: beyond MAX_CLAIMS
                  "usage": usage,
                  # D5: what each researcher found, so a cut-off summary can be seen, not just counted.
                  "findings": [{"subtask_id": f.subtask_id, "question": questions.get(f.subtask_id),
@@ -125,8 +152,12 @@ def ask(question: str,
         for agent, a in usage["by_agent"].items():
             log.info("  %-10s %2d calls  %6d in  %5d out  %d cut off",
                      agent, a["calls"], a["in"], a["out"], a["cut_off"])
-        log.info("final verdicts %s after %d revision(s); saved runs/%s.md and .json",
-                 stats["verdicts"], stats["revisions"], run_id)
+        for i, r in enumerate(rounds, 1):
+            log.info("  verify round %d: %d claims, %d supported, %d contradicted, %d not_found "
+                     "-> unsupported %.1f%%", i, r["claims"], r["supported"], r["contradicted"],
+                     r["not_found"], 100 * r["unsupported_rate"])
+        log.info("final verdicts %s after %d revision(s), %d claims unchecked; saved runs/%s.md and .json",
+                 stats["verdicts"], stats["revisions"], stats["claims_unchecked"], run_id)
     except Exception:
         log.exception("run %s failed", run_id)     # the traceback goes into the log file too
         raise
@@ -136,7 +167,9 @@ def ask(question: str,
             log_file.close()
     short = {k: stats[k] for k in ("seconds", "sources", "subtasks", "failed_subtasks",
                                    "revisions", "verdicts")}
-    short |= {"in_tokens": usage["in_tokens"], "out_tokens": usage["out_tokens"],
+    short |= {"unsupported": " -> ".join(f"{100 * r['unsupported_rate']:.1f}%" for r in rounds),
+              "claims_unchecked": stats["claims_unchecked"],
+              "in_tokens": usage["in_tokens"], "out_tokens": usage["out_tokens"],
               "cut_offs": len(usage["cut_offs"])}
     typer.echo(f"{text}\n\n---\n{short}\n(saved runs/{run_id}.md, details in .json, "
                f"full log in .log)")

@@ -7,7 +7,8 @@ Cost = input/output tokens × model price.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Baseline (W1) | 2026-12-12 | 5 | 10.77 | 14.8 | 6,244 | 1,550 | $0.0014 | 0 / 5 | All calls on claude-haiku-5-5, thinking off (D2), source list by code (D3); write call only |
 | W2 graph, plan as written | 2026-12-21 | 5 | 23.83 | 20.0 | 33,743 | 7,034 | $0.0069 | 25 calls / 5 runs | S2.1–S2.5b limits; researchers cut 20/21, analyst 5/5, writer 0/5; all calls counted |
-| **W2 graph (D4)** | 2026-12-21 | 5 | **22.81** | **19.0** | **31,976** | **6,589** | **$0.0065** | **0** | Researchers ≤8 one-sentence bullets, 1 URL each, 1200 tokens; analyst ≤12 points, 2500 tokens (D4); all calls counted |
+| W2 graph (D4) | 2026-12-21 | 5 | 22.81 | 19.0 | 31,976 | 6,589 | $0.0065 | 0 | Researchers ≤8 one-sentence bullets, 1 URL each, 1200 tokens; analyst ≤12 points, 2500 tokens (D4); all calls counted |
+| **W3 fact-check** | 2026-12-25 | 5 | **100.37** | **19.6** | **769,256** | **18,309** | **$0.0861** | **0** | **+ claim extraction, per-claim verify against snippets (D9), revise once, Verification table. Unsupported claims 23.8% before revision → 19.8% after (pooled); verifier = 91% of cost** |
 
 ## Baseline (W1): per question
 
@@ -100,6 +101,55 @@ The analyst and writer each read all sources in full (about 10–12K input token
 The last two rows are rough automatic counts (keyword matches and sentence splits), not quality scores; W4's evals measure quality properly.
 
 **Pass A against Pass B:** the plan's limits cut off 25 calls in 5 runs; D4's cut off none, and cost slightly less ($0.0065 against $0.0069), because a cut-off still bills the full limit. Researchers now average 762 output tokens per call, so 1,200 leaves about a third spare. Analysts used 1,212–1,776 (Pass B): the old 1,500 would still have cut 1 of the 5 runs, and two more came within 20 tokens of it.
+
+## W3 fact-check: per question
+
+Pipeline: the W2 graph, then extract claims → verify each claim (parallel) → revise once if any claim is not supported → extract + verify again → finalize (T3.2–T3.5). Everything on `claude-haiku-5-5`, thinking off. The verifier sees the **search snippets only**, not full pages (D9). Details per run in `runs/<id>.json` (`verify_rounds`) and `runs/<id>.log`.
+
+**Unsupported rate** = (contradicted + not_found) ÷ claims checked in that round. "Before" is the first verify round. "After" is the second, run on the claims extracted again from the **revised** report, so it is a rate per report, not the same claims twice. No claim was ever labelled `contradicted`; every unsupported claim is `not_found`. Unchecked = claims the extractor found beyond `MAX_CLAIMS` = 40 in the final report (D10); the report says so above its table.
+
+| # | Question | Run | Time (s) | Sources | Claims (r1) | Unsupported before | Claims (r2) | Unsupported after | Change | Unchecked (r1 → r2) | Calls | Input tokens | Output tokens | Est. cost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | mRNA vaccines | `aa6e3cbf` | 82.56 | 20 | 29 | 10 (34.5%) | 33 | 12 (36.4%) | +1.9 pts | 0 → 0 | 72 | 631,398 | 14,611 | $0.0704 |
+| 2 | Indian company → cloud 2027 | `cec19ce5` | 98.46 | 20 | 33 | 4 (12.1%) | 34 | 4 (11.8%) | −0.3 pts | 0 → 0 | 77 | 774,498 | 18,106 | $0.0865 |
+| 3 | Solid-state vs Li-ion | `08172c7c` | 111.40 | 19 | 40 | 7 (17.5%) | 40 | 5 (12.5%) | −5.0 pts | 8 → 5 | 90 | 820,200 | 20,134 | $0.0921 |
+| 4 | Temperature rise 1900–2025 | `bd9fa348` | 117.99 | 20 | 40 | 15 (37.5%) | 40 | 12 (30.0%) | −7.5 pts | 4 → 2 | 90 | 930,770 | 21,044 | $0.1036 |
+| 5 | Remote work productivity | `beae0d41` | 91.45 | 19 | 30 | 5 (16.7%) | 35 | 3 (8.6%) | −8.1 pts | 0 → 0 | 75 | 689,412 | 17,652 | $0.0778 |
+| | **Average** | | **100.37** | **19.6** | **34.4** | **23.7%** | **36.4** | **19.9%** | **−3.8 pts** | 2.4 → 1.4 | **80.8** | **769,256** | **18,309** | **$0.0861** (total $0.43) |
+
+Pooled over all claims: **41 of 172 unsupported before (23.8%), 36 of 182 after (19.8%)**. Every run revised exactly once (`MAX_REVISIONS` = 1), no call was cut off, and no subtask failed.
+
+### Where the tokens go (average per run)
+
+| Agent | Calls | Input tokens | Output tokens | Est. cost | Share of cost |
+| --- | --- | --- | --- | --- | --- |
+| planner | 1 | 590 | 413 | $0.0003 | 0.3% |
+| researcher | 4 | 9,416 | 3,154 | $0.0025 | 2.9% |
+| analyst | 1 | 11,871 | 1,364 | $0.0019 | 2.2% |
+| writer (write + revise) | 2 | 12,318 | 3,446 | $0.0030 | 3.5% |
+| verifier (2 extract + ~71 verify) | 73 | 735,060 | 9,932 | $0.0785 | **91.2%** |
+
+Each verify call carries the whole evidence pack (23–28K characters, about 10K tokens) for **one** claim, so the verifier's input is about 96% of all input tokens. The two verify rounds take 48–73 s of each run (about 58% of the time). Both are what W5's prompt caching (the pack is identical for every claim) and W6's verdict cache target.
+
+### W3 against W2
+
+| | W2 graph (D4) | W3 fact-check | Change |
+| --- | --- | --- | --- |
+| Time | 22.81 s | 100.37 s | **4.4× slower** |
+| Cost per question | $0.0065 | $0.0861 | **13×** |
+| LLM calls | 7 | 80.8 | |
+| Claims checked | none | 34–36 per report | every report now ends with a Verification table |
+| Unsupported claims in the final report | unknown | 19.8% (pooled) | now measured |
+
+### What the numbers mean
+
+- **Revision helps, but only a little:** −3.8 points on average, 4 of 5 questions better. One revise pass softens or drops some problem claims, but it doesn't add evidence, and the revised report brings new claims of its own.
+- **Q1 got slightly worse after revision, and the reviser caused it.** It turned problem claims into attributions ("Source [16] states that…", "Sources [8][16][18] are public-health or explainer pieces"). The extractor then counted these as separate claims: claims about the sources went from 6 to 13 (a rough count by text pattern), and 7 of the 13 came back `not_found`. A claim *about* a source isn't something a passage states. Without these claims, Q1 goes 34.8% → 25.0%. The earlier run `8a5c0dd0` showed the same kind of claim (its c40).
+- **Fake quotes are common, and code caught them:** 19 of 172 claims in round 1 (14 of 182 in round 2) were labelled `supported` by the model, but the quote wasn't in the chunk it named, so code downgraded them to `not_found`. That's 46% of all unsupported verdicts in round 1. Without the code check (T3.4), the reported rate would have been about 13% instead of 24%. **Caveat:** the rejected quote isn't saved, so we can't yet tell a made-up quote from a near-miss, such as a different dash, degree sign or curly quote (`quote_is_real` only normalises case and spaces). Q4 has the most rejections (7), and it is the question full of figures like "1.44 ± 0.09 °C". Since these runs, `runs/<id>.log` records each rejected quote next to the full text of the chunk it named (`rejected quote:` lines), so the next run can answer this.
+- **The verifier is strict and not fully consistent:** with the same snippets, "mRNA is degraded within a few days" was supported by S16#2 ("broken down within hours to days"), while "vaccine mRNA is broken down … over a period of days", citing the same source, came back `not_found`. Haiku tends to answer `not_found` when the claim's wording differs from the snippet.
+- **Rates vary a lot between runs of the same question:** Q1 was 7.5% (3 of 40) in `8a5c0dd0` the day before and 34.5% here, with different Tavily results. One run per question is a rough signal; W4's eval set runs more questions and scores them automatically.
+- **The claim cap matters for long reports:** Q3 (48 then 45 claims) and Q4 (44 then 42) went over 40. Their final reports say 5 and 2 claims were not checked (D10).
+- **Reliability:** 9 connection errors in about 350 verify calls, all recovered by the gateway's retries. No verify call failed for good, so D8's fallback never triggered.
 
 ## Doubtful claims (W1 baseline)
 

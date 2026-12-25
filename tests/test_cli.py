@@ -55,6 +55,44 @@ def test_ask_runs_the_graph_and_saves_run_files(monkeypatch):
     assert stats["claims"][1] == {"id": "c2", "text": "The sky is blue.", "cited_sources": [1],
                                   "label": "supported", "evidence_chunk_id": "S1#1",
                                   "quote": "The sky is blue."}
+    # T3.6: one verify round (no revise), so the rate before = the rate after.
+    assert stats["verify_rounds"] == [{"claims": 2, "supported": 2, "contradicted": 0, "not_found": 0,
+                                       "unsupported_rate": 0.0}]
+    assert stats["unsupported_before"] == stats["unsupported_after"] == 0.0
+    assert stats["claims_unchecked"] == 0
+    assert "'unsupported': '0.0%'" in result.output
+
+
+def test_both_verify_rounds_are_saved_when_the_report_is_revised(monkeypatch):
+    # T3.6: round 1 says c2 is not_found -> revise -> round 2 checks the revised report, where
+    # everything is supported. The 2nd verify overwrites state["verdicts"]; the stats keep both.
+    rounds_seen = {"n": 0}
+    ok = FACT_CHECK_OK["Verdict"]
+
+    def verdict(user):
+        rounds_seen["n"] += 1                   # calls 1-2 = round 1, calls 3-4 = round 2
+        cid = user.split("\n\nClaim ")[1].split(":")[0]
+        if rounds_seen["n"] <= 2 and cid == "c2":
+            return {"claim_id": cid, "label": "not_found"}
+        return ok
+    fake_gw = FakeGateway(texts={"write": "# Report\nA is true [1]."},
+                          structured={"Plan": PLAN, **FACT_CHECK_OK, "Verdict": verdict})
+    monkeypatch.setattr("researchops.llm.gateway.LLMGateway", lambda: fake_gw)
+    monkeypatch.setattr("researchops.tools.search.tavily", lambda: FakeSearch())
+
+    result = CliRunner().invoke(app, ["ask", "How do mRNA vaccines work?"])
+
+    assert result.exit_code == 0, result.output
+    [js] = Path("runs").glob("*.json")
+    stats = json.loads(js.read_text())
+    assert stats["revisions"] == 1
+    assert [(r["supported"], r["not_found"]) for r in stats["verify_rounds"]] == [(1, 1), (2, 0)]
+    assert (stats["unsupported_before"], stats["unsupported_after"]) == (0.5, 0.0)
+    assert stats["verdicts"] == {"supported": 2}           # the final verdicts = the last round
+    assert "'unsupported': '50.0% -> 0.0%'" in result.output
+    log = next(Path("runs").glob("*.log")).read_text(encoding="utf-8")
+    assert "verify round 1: 2 claims, 1 supported, 0 contradicted, 1 not_found -> unsupported 50.0%" in log
+    assert "verify round 2: 2 claims, 2 supported" in log
 
 
 def test_usage_summary_totals_and_cut_offs():
