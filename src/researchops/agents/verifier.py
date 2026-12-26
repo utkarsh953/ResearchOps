@@ -43,6 +43,14 @@ async def extract_claims(state: ResearchState, deps: Deps) -> dict:
         log.info("extract_claims: %s of %d chars -> %d claims",
                  which, len(state["draft"]), len(out.claims))
     claims = out.claims[:MAX_CLAIMS]             # code enforces the limit, not the prompt
+    # Not in S3.2 (T4.1 audit): code numbers the claims c1..cN. Verdicts, the reviser's problem
+    # list and the table are all matched by claim id, so a repeated id from the model would put
+    # one claim's verdict on another. The model's ids vary: run 3c7ec2f5 returned "1".."32" once.
+    model_ids = [c.id for c in claims]
+    claims = [c.model_copy(update={"id": f"c{i}"}) for i, c in enumerate(claims, 1)]
+    if model_ids != [c.id for c in claims]:
+        log.info("extract_claims: renumbered the model's claim ids %s to c1..c%d",
+                 _short(", ".join(model_ids), 60), len(claims))
     for c in claims:
         log.info("  claim %s cites %s: %s", c.id, c.cited_sources or "nothing", _short(c.text))
     # Overwritten each round, so after a revise it counts the revised report only (D10).

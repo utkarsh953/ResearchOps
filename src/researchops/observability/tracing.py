@@ -11,6 +11,14 @@ from langfuse.span_filter import is_langfuse_span
 log = logging.getLogger(__name__)
 
 
+def name_generation(*, model: str, agent: str, task: str) -> None:
+    """Not in S4.1b: name the current generation "agent/task" when the attempt STARTS, so an
+    attempt that fails (and is retried) shows as e.g. "verifier/verify" (ERROR), not "llm_call"."""
+    with contextlib.suppress(Exception):
+        get_client().update_current_generation(name=f"{agent}/{task}", model=model,
+                                               metadata={"agent": agent, "task": task})
+
+
 def record_generation(*, model: str, agent: str, task: str, usage, cost: float | None = None) -> None:
     """Attach model, tokens and cost to the current Langfuse generation."""
     with contextlib.suppress(Exception):   # tracing must never break a run

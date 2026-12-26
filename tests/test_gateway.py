@@ -147,3 +147,19 @@ async def test_usage_tally_has_one_entry_per_call(mock_anthropic):
         ("planner", "plan", 5, 3, "end_turn"),
         ("researcher", "summarise", 9, 800, "max_tokens")]
     assert all(u["ms"] >= 0 and u["model"] for u in gw.usage)
+
+
+async def test_call_time_excludes_the_wait_for_a_slot(mock_anthropic):
+    # T4.1 fix: 8 calls at once, 4 slots, each answer takes 0.1 s. Before the fix, the last 4
+    # recorded ~0.2 s (0.1 queueing + 0.1 call). Now every call records ~0.1 s, and the queueing
+    # shows separately as wait_ms: ~0 for the first 4, ~0.1 s for the other 4.
+    import asyncio
+    mock = mock_anthropic(anthropic_message("ok"), delay=0.1)
+    gw = LLMGateway(client=mock.client)            # llm_max_concurrency = 4 (default)
+    results = await asyncio.gather(*(gw.complete(task="verify", agent="verifier", system="s", user=str(i))
+                                     for i in range(8)))
+    assert mock.peak == 4
+    assert all(90 <= r.latency_ms < 180 for r in results)          # the call only
+    waits = sorted(r.wait_ms for r in results)
+    assert all(w < 50 for w in waits[:4]) and all(w >= 80 for w in waits[4:])
+    assert sorted(u["wait_ms"] for u in gw.usage) == [round(w) for w in waits]   # tally too

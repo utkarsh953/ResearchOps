@@ -71,6 +71,24 @@ async def test_exactly_max_claims_is_unchanged(caplog):
     assert out["claims_unchecked"] == 0 and "unchecked" not in caplog.text
 
 
+async def test_code_numbers_claims_c1_to_cn_whatever_ids_the_model_returns(caplog):
+    # T4.1 audit: ids come back as "1", "2", "2" (format changed, one repeated). Code renumbers
+    # them in order, so each claim keeps its own verdict and table row.
+    gw = FakeGateway(structured={"Claims": {"claims": [
+        {"id": "1", "text": "A."}, {"id": "2", "text": "B."}, {"id": "2", "text": "C."}]}})
+    with caplog.at_level("INFO"):
+        out = await one_node_graph(gw).ainvoke({"draft": DRAFT})
+    assert [(c.id, c.text) for c in out["claims"]] == [("c1", "A."), ("c2", "B."), ("c3", "C.")]
+    assert "renumbered the model's claim ids 1, 2, 2 to c1..c3" in caplog.text
+
+
+async def test_ids_already_c1_to_cn_are_kept_without_a_log_line(caplog):
+    gw = FakeGateway(structured={"Claims": claims_of(3)})
+    with caplog.at_level("INFO"):
+        out = await one_node_graph(gw).ainvoke({"draft": DRAFT})
+    assert [c.id for c in out["claims"]] == ["c1", "c2", "c3"] and "renumbered" not in caplog.text
+
+
 # --- T3.4: quote_is_real ----------------------------------------------------------------
 
 CHUNKS = {"S1#1": Chunk(chunk_id="S1#1", source_id=1, url="https://a.org",

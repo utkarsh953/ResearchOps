@@ -15,7 +15,7 @@ from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt,
 from researchops.config import get_settings
 from researchops.llm.breaker import CircuitBreaker, CircuitOpen
 from researchops.llm.router import Task, models_for
-from researchops.observability.tracing import observe, record_generation
+from researchops.observability.tracing import name_generation, observe, record_generation
 
 T = TypeVar("T", bound=BaseModel)
 log = logging.getLogger(__name__)
@@ -42,16 +42,18 @@ def thinking_for(model: str) -> dict | Omit:
     return _THINKING_OFF.get(model, omit)
 
 
-def _log_call(agent, task, model, tokens_in, tokens_out, ms, stop) -> None:
+def _log_call(agent, task, model, tokens_in, tokens_out, ms, stop, wait_ms=0.0) -> None:
     # Not in the plan: one line per LLM call, shown with `researchops ask -v`. Never the
     # prompt or the key, only sizes. A cut-off answer is a WARNING so it always shows.
     level = logging.WARNING if stop == "max_tokens" else logging.INFO
     # Week 4 (D11): the same numbers as `extra` fields, so they become keys in the JSON log
     # (filter by agent, sum tokens). The text log shows only the message, as before.
-    log.log(level, "LLM %s/%s model=%s in=%d out=%d %.0fms stop=%s",
-            agent, task, model, tokens_in, tokens_out, ms, stop,
+    # ms = the model's time for the attempt that answered; wait = time spent queueing for one of
+    # the llm_max_concurrency slots (T4.1 fix: before, ms included the wait, e.g. 8-30 s verify calls).
+    log.log(level, "LLM %s/%s model=%s in=%d out=%d %.0fms wait=%.0fms stop=%s",
+            agent, task, model, tokens_in, tokens_out, ms, wait_ms, stop,
             extra={"agent": agent, "task": task, "model": model, "tokens_in": tokens_in,
-                   "tokens_out": tokens_out, "ms": round(ms), "stop": stop})
+                   "tokens_out": tokens_out, "ms": round(ms), "wait_ms": round(wait_ms), "stop": stop})
 
 
 def _log_retry(label, retry_state) -> None:
@@ -68,8 +70,9 @@ class LLMResult:
     model: str
     input_tokens: int
     output_tokens: int
-    latency_ms: float
+    latency_ms: float          # the model's time only (T4.1 fix), not the wait for a slot
     stop_reason: str | None    # "max_tokens" means the answer was cut off!
+    wait_ms: float = 0.0       # not in the plan (T4.1): time queued for a concurrency slot
 
 
 class LLMGateway:
@@ -95,13 +98,13 @@ class LLMGateway:
             return await self.client.messages.create(
                 model=model, max_tokens=max_tokens, system=system, thinking=thinking_for(model),
                 messages=[{"role": "user", "content": user}])
-        resp, model, ms = await self._run(task, agent, call)
+        resp, model, ms, wait_ms = await self._run(task, agent, call)
         result = LLMResult(text="".join(b.text for b in resp.content if b.type == "text"),
                            model=model, input_tokens=resp.usage.input_tokens,
                            output_tokens=resp.usage.output_tokens, latency_ms=ms,
-                           stop_reason=resp.stop_reason)
+                           stop_reason=resp.stop_reason, wait_ms=wait_ms)
         self._record(agent, task, model, result.input_tokens, result.output_tokens, ms,
-                     result.stop_reason)
+                     result.stop_reason, wait_ms)
         return result
 
     async def complete_structured(self, *, task: Task, agent: str, system: str, user: str,
@@ -112,18 +115,18 @@ class LLMGateway:
             return await self.client.messages.parse(
                 model=model, max_tokens=max_tokens, system=system, thinking=thinking_for(model),
                 messages=[{"role": "user", "content": user}], output_format=schema)
-        resp, model, ms = await self._run(task, agent, call)
+        resp, model, ms, wait_ms = await self._run(task, agent, call)
         self._record(agent, task, model, resp.usage.input_tokens, resp.usage.output_tokens, ms,
-                     resp.stop_reason)
+                     resp.stop_reason, wait_ms)
         if resp.stop_reason == "max_tokens" or resp.parsed_output is None:
             raise ValueError(f"No complete structured output (stop_reason={resp.stop_reason})")
         return resp.parsed_output
 
     # ---------- internals ----------
-    def _record(self, agent, task, model, tokens_in, tokens_out, ms, stop) -> None:
-        _log_call(agent, task, model, tokens_in, tokens_out, ms, stop)
+    def _record(self, agent, task, model, tokens_in, tokens_out, ms, stop, wait_ms=0.0) -> None:
+        _log_call(agent, task, model, tokens_in, tokens_out, ms, stop, wait_ms)
         self.usage.append({"agent": agent, "task": task, "model": model, "in": tokens_in,
-                           "out": tokens_out, "ms": round(ms), "stop": stop})
+                           "out": tokens_out, "ms": round(ms), "wait_ms": round(wait_ms), "stop": stop})
 
     def _breaker(self, model: str) -> CircuitBreaker:
         return self._breakers.setdefault(model, CircuitBreaker())
@@ -137,9 +140,7 @@ class LLMGateway:
         models = list(dict.fromkeys(models_for(task)))
         for i, model in enumerate(models):
             try:
-                start = time.perf_counter()
-                resp = await self._call_with_retries(model, call, agent=agent, task=task)
-                ms = (time.perf_counter() - start) * 1000
+                resp, ms, wait_ms = await self._call_with_retries(model, call, agent=agent, task=task)
             except (CircuitOpen, *RETRYABLE) as e:
                 last_error = e
                 if i + 1 < len(models):   # not in the plan: say so when we switch models
@@ -147,17 +148,17 @@ class LLMGateway:
                                 agent, task, model, type(e).__name__, models[i + 1])
                 continue          # provider trouble: try the fallback model
             # any other exception (400 etc.) is not caught: our bug, don't hide it
-            return resp, model, ms
+            return resp, model, ms, wait_ms
         raise last_error  # every model failed
 
-    # W4 (S4.1b): one Langfuse generation per model tried, retries included (their waits show
-    # as a longer bar). Prompts and answers are NOT sent (capture_input/output=False), only
-    # what record_generation attaches. Without keys this is a no-op wrapper.
-    @observe(name="llm_call", as_type="generation", capture_input=False, capture_output=False)
     async def _call_with_retries(self, model: str, call, *, agent: str = "", task: str = ""):
+        """Returns (response, ms, wait_ms). T4.1 fix (not in the plan): ms is timed INSIDE the
+        slot, so it is the model's time for the attempt that answered; wait_ms is the time spent
+        queueing for a slot (all attempts). Retry backoff sleeps are in neither."""
         label = f"{agent}/{task}"
         breaker = self._breaker(model)
         breaker.before_call()   # raises CircuitOpen immediately if the model is failing
+        waited = ms = 0.0
         try:
             async for attempt in AsyncRetrying(
                     retry=retry_if_exception_type(RETRYABLE),
@@ -165,8 +166,12 @@ class LLMGateway:
                     stop=stop_after_attempt(MAX_ATTEMPTS), reraise=True,
                     before_sleep=lambda rs: _log_retry(label, rs)):
                 with attempt:
+                    queued = time.perf_counter()
                     async with self._slots:        # W2: cap calls in flight
-                        resp = await call(model)
+                        started = time.perf_counter()
+                        waited += started - queued
+                        resp = await self._send(model, call, agent=agent, task=task)
+                        ms = (time.perf_counter() - started) * 1000
         except RETRYABLE:
             was = breaker.state
             breaker.on_failure()
@@ -175,5 +180,16 @@ class LLMGateway:
                             model, breaker.failures, breaker.reset_after)
             raise
         breaker.on_success()
+        return resp, ms, waited * 1000
+
+    # W4 (S4.1b): "decorate the method that makes the provider call". It runs inside the slot,
+    # so a generation measures the model's time, not the queue (T4.1 fix), and each HTTP attempt
+    # is its own generation: a retried call shows one ERROR generation, then the one that
+    # answered. Prompts and answers are NOT sent (capture_input/output=False), only what
+    # record_generation attaches. Without keys this is a no-op wrapper.
+    @observe(name="llm_call", as_type="generation", capture_input=False, capture_output=False)
+    async def _send(self, model: str, call, *, agent: str, task: str):
+        name_generation(model=model, agent=agent, task=task)
+        resp = await call(model)
         record_generation(model=model, agent=agent, task=task, usage=resp.usage)   # W4; cost: W5
         return resp

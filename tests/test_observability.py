@@ -121,9 +121,18 @@ def test_record_generation_attaches_model_tokens_and_names_it(monkeypatch):
     assert fake.generations[1]["cost_details"] == {"total": 0.5}
 
 
+def test_name_generation_names_an_attempt_before_it_runs(monkeypatch):
+    fake = FakeLangfuse()
+    monkeypatch.setattr(tracing, "get_client", lambda: fake)
+    tracing.name_generation(model="claude-haiku-5-5", agent="verifier", task="verify")
+    assert fake.generations == [{"name": "verifier/verify", "model": "claude-haiku-5-5",
+                                 "metadata": {"agent": "verifier", "task": "verify"}}]
+
+
 def test_tracing_never_breaks_a_run(monkeypatch):
     monkeypatch.setattr(tracing, "get_client", lambda: FakeLangfuse(fail=True))
     tracing.record_generation(model="m", agent="a", task="t", usage=usage())   # no exception
+    tracing.name_generation(model="m", agent="a", task="t")                     # no exception
 
 
 async def test_gateway_records_one_generation_per_successful_call(mock_anthropic, monkeypatch):
@@ -137,7 +146,7 @@ async def test_gateway_records_one_generation_per_successful_call(mock_anthropic
     gw = LLMGateway(client=mock.client)
     await gw.complete(task="summarise", agent="researcher", system="s", user="u")
     assert len(mock.requests) == 2
-    [g] = seen
+    [g] = seen              # the failed attempt raised before record_generation: not recorded
     assert (g["model"], g["agent"], g["task"]) == ("claude-haiku-5-5", "researcher", "summarise")
     assert (g["usage"].input_tokens, g["usage"].output_tokens) == (42, 7)
 

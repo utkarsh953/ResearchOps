@@ -28,7 +28,7 @@ class FakeGateway:
 
     def _result(self, task, agent="fake"):
         self.usage.append({"agent": agent, "task": task, "model": "fake", "in": 10, "out": 10,
-                           "ms": 1, "stop": "end_turn"})
+                           "ms": 1, "wait_ms": 0, "stop": "end_turn"})
         text = self.texts.get(task, f"fake {task}")
         return LLMResult(text=text, model="fake", input_tokens=10, output_tokens=10,
                          latency_ms=1.0, stop_reason="end_turn")

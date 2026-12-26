@@ -385,7 +385,7 @@ gantt
 How to read it:
 
 - **The W2 part takes 24 s, the fact-check 67 s.** The two verify rounds alone take 49 s (red bars).
-- **Verify is slow because of the cap, not the model:** 30 claims, at most 4 calls in flight (`llm_max_concurrency`), about 3 s each, so about 8 waves of about 3 s. W5's caching makes each call cheaper; W6's verdict cache skips claims already checked.
+- **Verify is slow because of the cap, not the model:** 30 claims, at most 4 calls in flight (`llm_max_concurrency`), about 3 s of model time each (23.0 s × 4 slots ÷ 30 calls = 3.1 s), so about 8 waves. The per-call times in this run's log say 11.5 s median and 22.5 s maximum, because until the T4.1 timing fix they included the wait for a slot. Logs since then show both: `… 3012ms wait=11840ms …`. W5's caching makes each call cheaper; W6's verdict cache skips claims already checked.
 - **Revise ran because 5 of 30 claims were unsupported** (16.7%). Round 2 checks a new set of claims, extracted from the revised draft: 3 of 35 were unsupported (8.6%).
 
 | Agent | Calls | Input tokens | Output tokens | Est. cost |
@@ -412,7 +412,7 @@ How to read it:
 ### Rules the code enforces (new in W3)
 
 - **A verdict counts only with a real quote:** `supported` or `contradicted` needs a quote that code finds in the named chunk; otherwise it becomes `not_found`.
-- **Code sets the ids, not the model:** `claim_id` comes from the claim, and source numbers come from `SourceRegistry`.
+- **Code sets the ids, not the model, where it matters:** a verdict's `claim_id` is copied from the claim it checks (not taken from the model's answer), and source numbers come from `SourceRegistry`. Claim ids are numbered `c1…cN` by code after extraction (the model's own ids vary: in run `3c7ec2f5` round 1 it wrote `1…32`), so a repeated id can't put one claim's verdict on another.
 - **Hard limits:** `MAX_CLAIMS = 40` (the report says how many more were not checked, D10), `MAX_REVISIONS = 1`, fixed `max_tokens` for extract, verify and revise.
 - **One failed claim doesn't sink the run:** a verify call that fails after retries marks only that claim `not_found` (D8).
 - **Revise may only soften or delete,** never add facts. It sees only the problem claims.
