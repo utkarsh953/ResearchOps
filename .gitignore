@@ -7,3 +7,4 @@ CLAUDE.md
 .pytest_cache/
 .ruff_cache/
 runs/
+evals/langfuse_traces

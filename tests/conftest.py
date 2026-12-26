@@ -1,6 +1,7 @@
 """Shared test fixtures. Tests never call paid APIs and never read the real .env."""
 import asyncio
 import json
+import logging
 
 import httpx2
 import pytest
@@ -17,8 +18,12 @@ def fake_env(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic")
     monkeypatch.setenv("TAVILY_API_KEY", "test-tavily")
-    for var in ("MODEL_SMART", "MODEL_FAST", "LLM_THINKING"):
+    for var in ("MODEL_SMART", "MODEL_FAST", "LLM_THINKING", "LANGFUSE_PUBLIC_KEY",
+                "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL", "LANGFUSE_HOST"):
         monkeypatch.delenv(var, raising=False)
+    # Week 4: no Langfuse keys -> tracing is off (nothing exported). Silence its per-call
+    # "initialized without public_key" warning, as init_tracing() does in the CLI.
+    logging.getLogger("langfuse").setLevel(logging.ERROR)
     get_settings.cache_clear()   # get_settings() is lru_cached; reset so each test reads fresh env
     # Week 3: code that asks for the real embedder (e.g. the CLI) gets fake_embed instead,
     # so no test ever downloads or loads the fastembed model.

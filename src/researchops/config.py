@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     llm_timeout_s: float = 60.0
     llm_max_concurrency: int = 4             # max LLM calls in flight per process
     max_sources_per_query: int = 5
+    # Week 4 (S4.1b): Langfuse tracing. Optional: without both keys, tracing is off.
+    # langfuse 5.3 names the URL base_url (env LANGFUSE_BASE_URL); S4.1b's LANGFUSE_HOST is deprecated.
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"     # EU region; US: https://us.cloud.langfuse.com
 
 
 @lru_cache

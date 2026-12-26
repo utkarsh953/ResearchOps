@@ -1,4 +1,5 @@
-# src/researchops/llm/gateway.py  (Week 2: + retries, concurrency cap (S2.4), breaker + fallback (S2.6))
+# src/researchops/llm/gateway.py  (Week 2: + retries, concurrency cap (S2.4), breaker + fallback (S2.6);
+#                                   Week 4: + one Langfuse generation per provider call (S4.1b))
 import asyncio
 import logging
 import time
@@ -14,6 +15,7 @@ from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt,
 from researchops.config import get_settings
 from researchops.llm.breaker import CircuitBreaker, CircuitOpen
 from researchops.llm.router import Task, models_for
+from researchops.observability.tracing import observe, record_generation
 
 T = TypeVar("T", bound=BaseModel)
 log = logging.getLogger(__name__)
@@ -44,8 +46,12 @@ def _log_call(agent, task, model, tokens_in, tokens_out, ms, stop) -> None:
     # Not in the plan: one line per LLM call, shown with `researchops ask -v`. Never the
     # prompt or the key, only sizes. A cut-off answer is a WARNING so it always shows.
     level = logging.WARNING if stop == "max_tokens" else logging.INFO
+    # Week 4 (D11): the same numbers as `extra` fields, so they become keys in the JSON log
+    # (filter by agent, sum tokens). The text log shows only the message, as before.
     log.log(level, "LLM %s/%s model=%s in=%d out=%d %.0fms stop=%s",
-            agent, task, model, tokens_in, tokens_out, ms, stop)
+            agent, task, model, tokens_in, tokens_out, ms, stop,
+            extra={"agent": agent, "task": task, "model": model, "tokens_in": tokens_in,
+                   "tokens_out": tokens_out, "ms": round(ms), "stop": stop})
 
 
 def _log_retry(label, retry_state) -> None:
@@ -132,7 +138,7 @@ class LLMGateway:
         for i, model in enumerate(models):
             try:
                 start = time.perf_counter()
-                resp = await self._call_with_retries(model, call, label=f"{agent}/{task}")
+                resp = await self._call_with_retries(model, call, agent=agent, task=task)
                 ms = (time.perf_counter() - start) * 1000
             except (CircuitOpen, *RETRYABLE) as e:
                 last_error = e
@@ -144,7 +150,12 @@ class LLMGateway:
             return resp, model, ms
         raise last_error  # every model failed
 
-    async def _call_with_retries(self, model: str, call, *, label: str = ""):
+    # W4 (S4.1b): one Langfuse generation per model tried, retries included (their waits show
+    # as a longer bar). Prompts and answers are NOT sent (capture_input/output=False), only
+    # what record_generation attaches. Without keys this is a no-op wrapper.
+    @observe(name="llm_call", as_type="generation", capture_input=False, capture_output=False)
+    async def _call_with_retries(self, model: str, call, *, agent: str = "", task: str = ""):
+        label = f"{agent}/{task}"
         breaker = self._breaker(model)
         breaker.before_call()   # raises CircuitOpen immediately if the model is failing
         try:
@@ -164,4 +175,5 @@ class LLMGateway:
                             model, breaker.failures, breaker.reset_after)
             raise
         breaker.on_success()
+        record_generation(model=model, agent=agent, task=task, usage=resp.usage)   # W4; cost: W5
         return resp

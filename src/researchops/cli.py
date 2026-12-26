@@ -1,5 +1,6 @@
 # src/researchops/cli.py  (from Week 2 it runs the graph; Week 1's baseline() stays for T2.6)
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -7,7 +8,10 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
+import structlog
 import typer
+
+from researchops.observability.logging import json_formatter
 
 app = typer.Typer(help="ResearchOps command line")
 
@@ -40,6 +44,22 @@ async def run_graph(question: str, run_id: str, gw) -> tuple[dict, list[dict]]:
     return final, rounds
 
 
+async def traced_run(run_id: str, user_id: str, question: str, gw, tags: list[str]):
+    """S4.1b: the whole run is one Langfuse trace (a span named "research_run"), grouped by
+    session_id=run_id; every LLM call inside becomes a generation under it.
+    Not in S4.1b: capture_input/output=False, because the inputs include the gateway object and
+    the output is the whole state (all sources, claims, the report). Only the question goes."""
+    from researchops.observability.tracing import get_client, observe, propagate_attributes
+
+    @observe(name="research_run", capture_input=False, capture_output=False)
+    async def _run():
+        with contextlib.suppress(Exception):          # tracing must never break a run
+            get_client().update_current_span(input={"question": question})
+        with propagate_attributes(session_id=run_id, user_id=user_id, tags=tags):
+            return await run_graph(question, run_id, gw)
+    return await _run()
+
+
 def verify_round(verdicts: list) -> dict:
     """T3.6: one round's counts and its unsupported-claim rate = (contradicted + not_found) / claims."""
     n = Counter(v.label for v in verdicts)
@@ -68,11 +88,15 @@ def usage_summary(usage: list[dict]) -> dict:
 _OUR_HANDLER = "researchops"     # tag on the handlers setup_logging adds, so it can replace them
 
 
-def setup_logging(verbose: bool, log_file: Path | None = None) -> logging.FileHandler | None:
-    """Not in the plan. Two outputs (T3.5):
+def setup_logging(verbose: bool, log_file: Path | None = None,
+                  json_file: Path | None = None) -> list[logging.FileHandler]:
+    """Not in the plan. Three outputs (T3.5, T4.1):
     - stderr: every step and LLM call with -v, otherwise only WARNINGs (the report stays on stdout);
-    - log_file: ALWAYS everything at INFO, so a run can be read back afterwards.
-    HTTP libraries stay at WARNING so their per-request lines don't drown ours."""
+    - log_file: ALWAYS everything at INFO as readable text, so a run can be read back afterwards;
+    - json_file (W4, D11): the SAME records, one JSON object per line, each with run_id
+      (S4.1's format: for filtering and tools; W7/W9 ship these lines to CloudWatch).
+    HTTP libraries stay at WARNING so their per-request lines don't drown ours.
+    Returns the file handlers, for the caller to close."""
     fmt = logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)-7s %(name)-28s %(message)s",
                             datefmt="%H:%M:%S")
     root = logging.getLogger()
@@ -82,19 +106,22 @@ def setup_logging(verbose: bool, log_file: Path | None = None) -> logging.FileHa
     root.setLevel(logging.INFO)
     screen = logging.StreamHandler()   # stderr
     screen.setLevel(logging.INFO if verbose else logging.WARNING)
-    handlers: list[logging.Handler] = [screen]
-    file = None
+    files: list[logging.FileHandler] = []
     if log_file is not None:
-        file = logging.FileHandler(log_file, encoding="utf-8")
-        file.setLevel(logging.INFO)
-        handlers.append(file)
-    for h in handlers:
+        files.append(logging.FileHandler(log_file, encoding="utf-8"))
+        files[-1].setFormatter(fmt)
+    if json_file is not None:
+        files.append(logging.FileHandler(json_file, encoding="utf-8"))
+        files[-1].setFormatter(json_formatter())
+    screen.setFormatter(fmt)
+    for h in files:
+        h.setLevel(logging.INFO)
+    for h in [screen, *files]:
         h.set_name(_OUR_HANDLER)
-        h.setFormatter(fmt)
         root.addHandler(h)
     for noisy in ("httpx", "httpx2", "httpcore", "anthropic", "fastembed", "huggingface_hub"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
-    return file
+    return files
 
 
 @app.command()
@@ -103,19 +130,25 @@ def ask(question: str,
     """researchops ask "How do mRNA vaccines work?" [-v]   (full log always in runs/<id>.log)"""
     run_id = uuid.uuid4().hex[:8]
     Path("runs").mkdir(exist_ok=True)
-    log_path = Path(f"runs/{run_id}.log")
-    log_file = setup_logging(verbose, log_path)
+    log_files = setup_logging(verbose, Path(f"runs/{run_id}.log"), Path(f"runs/{run_id}.jsonl"))
+    # S4.1: bind run_id once; from here every log line (JSON file) carries it, including lines
+    # from parallel researchers and verify calls, which inherit this context.
+    structlog.contextvars.bind_contextvars(run_id=run_id)
     log = logging.getLogger("researchops.cli")
     from researchops.config import get_settings
     from researchops.llm.gateway import LLMGateway
+    from researchops.observability.tracing import flush_tracing, init_tracing
     s = get_settings()
-    log.info("run %s started: %r", run_id, question)
+    log.info("run %s started: %r", run_id, question,
+             extra={"event_name": "run_started", "question_len": len(question)})
     log.info("models: smart=%s fast=%s, thinking %s, max %d LLM calls in flight",
              s.model_smart, s.model_fast, "on" if s.llm_thinking else "off", s.llm_max_concurrency)
+    init_tracing(s.langfuse_public_key, s.langfuse_secret_key, s.langfuse_base_url)
     try:
         gw = LLMGateway()
         t0 = time.perf_counter()
-        final, rounds = asyncio.run(run_graph(question, run_id, gw))
+        tags = sorted({s.model_smart, s.model_fast})   # T4.5 adds prompt versions
+        final, rounds = asyncio.run(traced_run(run_id, "cli", question, gw, tags))
         seconds = round(time.perf_counter() - t0, 2)
         # T3.5: finalize built the whole report: draft + notes + sources (D3) + Verification table.
         text = final["report"]
@@ -148,7 +181,10 @@ def ask(question: str,
         Path(f"runs/{run_id}.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
         log.info("run %s finished in %.2fs: %d LLM calls, %d in / %d out tokens, %d cut off",
                  run_id, seconds, usage["calls"], usage["in_tokens"], usage["out_tokens"],
-                 len(usage["cut_offs"]))
+                 len(usage["cut_offs"]),
+                 extra={"event_name": "run_finished", "seconds": seconds, "llm_calls": usage["calls"],
+                        "tokens_in": usage["in_tokens"], "tokens_out": usage["out_tokens"],
+                        "revisions": stats["revisions"], "unsupported_after": stats["unsupported_after"]})
         for agent, a in usage["by_agent"].items():
             log.info("  %-10s %2d calls  %6d in  %5d out  %d cut off",
                      agent, a["calls"], a["in"], a["out"], a["cut_off"])
@@ -156,15 +192,18 @@ def ask(question: str,
             log.info("  verify round %d: %d claims, %d supported, %d contradicted, %d not_found "
                      "-> unsupported %.1f%%", i, r["claims"], r["supported"], r["contradicted"],
                      r["not_found"], 100 * r["unsupported_rate"])
-        log.info("final verdicts %s after %d revision(s), %d claims unchecked; saved runs/%s.md and .json",
+        log.info("final verdicts %s after %d revision(s), %d claims unchecked; saved runs/%s.md, .json, "
+                 ".log and .jsonl",
                  stats["verdicts"], stats["revisions"], stats["claims_unchecked"], run_id)
     except Exception:
         log.exception("run %s failed", run_id)     # the traceback goes into the log file too
         raise
     finally:
-        if log_file is not None:
-            logging.getLogger().removeHandler(log_file)
-            log_file.close()
+        flush_tracing()                  # W4: send the trace before the process exits
+        structlog.contextvars.clear_contextvars()
+        for h in log_files:
+            logging.getLogger().removeHandler(h)
+            h.close()
     short = {k: stats[k] for k in ("seconds", "sources", "subtasks", "failed_subtasks",
                                    "revisions", "verdicts")}
     short |= {"unsupported": " -> ".join(f"{100 * r['unsupported_rate']:.1f}%" for r in rounds),
@@ -172,4 +211,4 @@ def ask(question: str,
               "in_tokens": usage["in_tokens"], "out_tokens": usage["out_tokens"],
               "cut_offs": len(usage["cut_offs"])}
     typer.echo(f"{text}\n\n---\n{short}\n(saved runs/{run_id}.md, details in .json, "
-               f"full log in .log)")
+               f"full log in .log, JSON log in .jsonl)")

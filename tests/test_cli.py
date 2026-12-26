@@ -1,6 +1,7 @@
 """T2.3: `researchops ask` runs the GRAPH end to end with fakes. Runs in conftest's temp dir,
 so runs/ is throwaway."""
 import json
+import logging
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -141,3 +142,52 @@ def test_log_file_has_the_whole_run_even_without_verbose(monkeypatch):
                  "finalize: report", "finished in", "final verdicts {'supported': 2}"):
         assert line in log, line
     assert "test-anthropic" not in log and "test-tavily" not in log     # never the keys
+
+
+def test_jsonl_log_has_the_same_run_with_run_id_on_every_line(monkeypatch):
+    # T4.1 (option A): runs/<id>.log stays readable text; runs/<id>.jsonl has the same records
+    # as JSON, each with this run's run_id, and the LLM-call lines carry their numbers as fields.
+    fake_gw = FakeGateway(texts={"write": "# Report"}, structured={"Plan": PLAN, **FACT_CHECK_OK})
+    monkeypatch.setattr("researchops.llm.gateway.LLMGateway", lambda: fake_gw)
+    monkeypatch.setattr("researchops.tools.search.tavily", lambda: FakeSearch())
+    result = CliRunner().invoke(app, ["ask", "How do mRNA vaccines work?"])
+    assert result.exit_code == 0, result.output
+
+    [jsonl] = Path("runs").glob("*.jsonl")
+    run_id = jsonl.stem
+    lines = [json.loads(x) for x in jsonl.read_text(encoding="utf-8").splitlines()]
+    text_lines = jsonl.with_suffix(".log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == len(text_lines)                  # the same records, two formats
+    assert all(x["run_id"] == run_id for x in lines)      # also from parallel researchers
+    assert not any("message" in x or "asctime" in x for x in lines)   # no text-formatter leftovers
+    assert '"event": "step 1 ▶ planner"' in jsonl.read_text(encoding="utf-8")   # UTF-8, not \\u25b6
+    events = [x["event"] for x in lines]
+    assert any(e.startswith("researcher t2: search found") for e in events)
+    assert any("verify c1: supported in S1#1" in e for e in events)      # indented in the text log
+    started = next(x for x in lines if x.get("event_name") == "run_started")
+    assert started["question_len"] == len("How do mRNA vaccines work?")
+    finished = next(x for x in lines if x.get("event_name") == "run_finished")
+    assert finished["llm_calls"] == 9 and finished["revisions"] == 0
+    assert any(e.startswith("tracing: off") for e in events)      # no keys in tests
+    raw = jsonl.read_text(encoding="utf-8")
+    assert "test-anthropic" not in raw and "test-tavily" not in raw     # never the keys
+
+
+def test_gateway_call_lines_carry_fields_in_json(mock_anthropic, monkeypatch, tmp_path):
+    # The gateway's per-call line: readable message in .log, numbers as JSON keys in .jsonl.
+    from conftest import anthropic_message
+    from researchops.cli import setup_logging
+    from researchops.llm.gateway import LLMGateway
+    files = setup_logging(False, tmp_path / "x.log", tmp_path / "x.jsonl")
+    try:
+        gw = LLMGateway(client=mock_anthropic(anthropic_message("ok", input_tokens=42, output_tokens=7)).client)
+        import asyncio
+        asyncio.run(gw.complete(task="write", agent="writer", system="s", user="u"))
+    finally:
+        for h in files:
+            logging.getLogger().removeHandler(h)
+            h.close()
+    [rec] = [json.loads(x) for x in (tmp_path / "x.jsonl").read_text().splitlines()]
+    assert {k: rec[k] for k in ("agent", "task", "tokens_in", "tokens_out", "stop")} == \
+        {"agent": "writer", "task": "write", "tokens_in": 42, "tokens_out": 7, "stop": "end_turn"}
+    assert "LLM writer/write model=" in (tmp_path / "x.log").read_text()
