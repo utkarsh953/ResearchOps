@@ -113,7 +113,8 @@ def test_record_generation_attaches_model_tokens_and_names_it(monkeypatch):
     tracing.record_generation(model="claude-haiku-5-5", agent="verifier", task="verify", usage=usage())
     [g] = fake.generations
     assert g["name"] == "verifier/verify" and g["model"] == "claude-haiku-5-5"
-    assert g["metadata"] == {"agent": "verifier", "task": "verify"}
+    assert g["metadata"] == {"agent": "verifier", "task": "verify", "stop_reason": None}
+    assert "level" not in g                            # a normal answer is not a warning
     assert g["usage_details"] == {"input": 42, "output": 7, "cache_read_input_tokens": 0,
                                   "cache_creation_input_tokens": 0}
     assert "cost_details" not in g                     # W5 adds prices
@@ -126,13 +127,41 @@ def test_name_generation_names_an_attempt_before_it_runs(monkeypatch):
     monkeypatch.setattr(tracing, "get_client", lambda: fake)
     tracing.name_generation(model="claude-haiku-5-5", agent="verifier", task="verify")
     assert fake.generations == [{"name": "verifier/verify", "model": "claude-haiku-5-5",
-                                 "metadata": {"agent": "verifier", "task": "verify"}}]
+                                 "metadata": {"agent": "verifier", "task": "verify", "wait_ms": 0}}]
+    tracing.name_generation(model="m", agent="verifier", task="verify", wait_ms=11839.6)
+    assert fake.generations[1]["metadata"]["wait_ms"] == 11840
+
+
+def test_cut_off_answer_is_a_warning_generation_with_its_stop_reason(monkeypatch):
+    fake = FakeLangfuse()
+    monkeypatch.setattr(tracing, "get_client", lambda: fake)
+    tracing.record_generation(model="m", agent="analyst", task="analyse", usage=usage(),
+                              stop_reason="max_tokens")
+    [g] = fake.generations
+    assert g["metadata"]["stop_reason"] == "max_tokens"
+    assert (g["level"], g["status_message"]) == ("WARNING", "cut off at max_tokens")
 
 
 def test_tracing_never_breaks_a_run(monkeypatch):
     monkeypatch.setattr(tracing, "get_client", lambda: FakeLangfuse(fail=True))
     tracing.record_generation(model="m", agent="a", task="t", usage=usage())   # no exception
     tracing.name_generation(model="m", agent="a", task="t")                     # no exception
+
+
+async def test_gateway_passes_wait_and_stop_reason_to_the_generation(mock_anthropic, monkeypatch):
+    # 5 calls, 4 slots, 0.1 s each: the 5th attempt queued ~0.1 s; that wait reaches
+    # name_generation, and each response's stop_reason reaches record_generation.
+    import asyncio
+    named, recorded = [], []
+    monkeypatch.setattr("researchops.llm.gateway.name_generation", lambda **kw: named.append(kw))
+    monkeypatch.setattr("researchops.llm.gateway.record_generation", lambda **kw: recorded.append(kw))
+    mock = mock_anthropic(anthropic_message("half", stop_reason="max_tokens"), delay=0.1)
+    gw = LLMGateway(client=mock.client)
+    await asyncio.gather(*(gw.complete(task="analyse", agent="analyst", system="s", user=str(i))
+                           for i in range(5)))
+    waits = sorted(kw["wait_ms"] for kw in named)
+    assert all(w < 50 for w in waits[:4]) and waits[4] >= 80
+    assert [kw["stop_reason"] for kw in recorded] == ["max_tokens"] * 5
 
 
 async def test_gateway_records_one_generation_per_successful_call(mock_anthropic, monkeypatch):

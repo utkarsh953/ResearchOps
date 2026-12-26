@@ -170,7 +170,8 @@ class LLMGateway:
                     async with self._slots:        # W2: cap calls in flight
                         started = time.perf_counter()
                         waited += started - queued
-                        resp = await self._send(model, call, agent=agent, task=task)
+                        resp = await self._send(model, call, agent=agent, task=task,
+                                                wait_ms=(started - queued) * 1000)
                         ms = (time.perf_counter() - started) * 1000
         except RETRYABLE:
             was = breaker.state
@@ -188,8 +189,9 @@ class LLMGateway:
     # answered. Prompts and answers are NOT sent (capture_input/output=False), only what
     # record_generation attaches. Without keys this is a no-op wrapper.
     @observe(name="llm_call", as_type="generation", capture_input=False, capture_output=False)
-    async def _send(self, model: str, call, *, agent: str, task: str):
-        name_generation(model=model, agent=agent, task=task)
+    async def _send(self, model: str, call, *, agent: str, task: str, wait_ms: float = 0.0):
+        name_generation(model=model, agent=agent, task=task, wait_ms=wait_ms)
         resp = await call(model)
-        record_generation(model=model, agent=agent, task=task, usage=resp.usage)   # W4; cost: W5
+        record_generation(model=model, agent=agent, task=task, usage=resp.usage,    # cost: W5
+                          stop_reason=resp.stop_reason)
         return resp

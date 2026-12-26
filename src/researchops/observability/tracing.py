@@ -11,23 +11,32 @@ from langfuse.span_filter import is_langfuse_span
 log = logging.getLogger(__name__)
 
 
-def name_generation(*, model: str, agent: str, task: str) -> None:
+def name_generation(*, model: str, agent: str, task: str, wait_ms: float = 0.0) -> None:
     """Not in S4.1b: name the current generation "agent/task" when the attempt STARTS, so an
-    attempt that fails (and is retried) shows as e.g. "verifier/verify" (ERROR), not "llm_call"."""
+    attempt that fails (and is retried) shows as e.g. "verifier/verify" (ERROR), not "llm_call".
+    wait_ms: how long this attempt queued for a concurrency slot before it was sent. The
+    generation's own duration is the model's time only, so the queueing goes in metadata."""
     with contextlib.suppress(Exception):
-        get_client().update_current_generation(name=f"{agent}/{task}", model=model,
-                                               metadata={"agent": agent, "task": task})
+        get_client().update_current_generation(
+            name=f"{agent}/{task}", model=model,
+            metadata={"agent": agent, "task": task, "wait_ms": round(wait_ms)})
 
 
-def record_generation(*, model: str, agent: str, task: str, usage, cost: float | None = None) -> None:
-    """Attach model, tokens and cost to the current Langfuse generation."""
+def record_generation(*, model: str, agent: str, task: str, usage, cost: float | None = None,
+                      stop_reason: str | None = None) -> None:
+    """Attach model, tokens and cost to the current Langfuse generation.
+    Not in S4.1b: stop_reason goes in metadata, and a cut-off answer (stop_reason "max_tokens")
+    makes the generation a WARNING, so cut-offs stand out in Langfuse as they do in the log.
+    (Metadata updates add keys: agent, task and wait_ms from name_generation stay.)"""
+    cut_off = stop_reason == "max_tokens"
     with contextlib.suppress(Exception):   # tracing must never break a run
         get_client().update_current_generation(
             # Not in S4.1b: name each generation "agent/task", so the trace reads
             # "verifier/verify" instead of 75 boxes all called "llm_call".
             name=f"{agent}/{task}",
             model=model,
-            metadata={"agent": agent, "task": task},
+            metadata={"agent": agent, "task": task, "stop_reason": stop_reason},
+            **({"level": "WARNING", "status_message": "cut off at max_tokens"} if cut_off else {}),
             usage_details={
                 "input": usage.input_tokens,
                 "output": usage.output_tokens,
