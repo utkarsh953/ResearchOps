@@ -21,6 +21,7 @@ class FakeGateway:
         self.in_flight = self.peak_in_flight = 0   # most structured calls running at once
         self.usage = []          # same shape as LLMGateway.usage (D5)
         self.max_tokens = []     # (agent, max_tokens) per call, to check each agent's limit
+        self.systems = []        # T4.5: (agent, task, system prompt) per call
 
     def _maybe_fail(self, user):
         if any(snippet in user for snippet in self.fail_on):
@@ -35,12 +36,14 @@ class FakeGateway:
 
     async def complete(self, *, task, agent, system, user, max_tokens=1024, cached_context=None):
         self.calls.append((task, agent, user))
+        self.systems.append((agent, task, system))
         self.max_tokens.append((agent, max_tokens))
         self._maybe_fail(user)
         return self._result(task, agent)
 
     async def complete_structured(self, *, task, agent, system, user, schema, **kw):
         self.calls.append((task, agent, user))
+        self.systems.append((agent, task, system))
         self.max_tokens.append((agent, kw.get("max_tokens", 1024)))
         self.in_flight += 1
         self.peak_in_flight = max(self.peak_in_flight, self.in_flight)

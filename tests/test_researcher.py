@@ -106,7 +106,9 @@ async def test_researchers_run_in_parallel():
 
 async def test_researcher_prompt_and_limit_agree():
     # D4 (option C): at most 8 one-sentence bullets, one URL each, max_tokens 1200 (S2.3: 800).
-    from researchops.agents.researcher import RESEARCHER_MAX_TOKENS, RESEARCHER_SYSTEM
+    from researchops.agents.researcher import RESEARCHER_MAX_TOKENS
+    from researchops.prompts.loader import load_prompt
+    RESEARCHER_SYSTEM = load_prompt("researcher").text
     gw = gateway()
     await run(gw, FakeSearch())
     assert RESEARCHER_MAX_TOKENS == 1200

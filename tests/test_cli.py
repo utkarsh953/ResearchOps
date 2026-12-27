@@ -8,6 +8,8 @@ from typer.testing import CliRunner
 
 from fakes import FACT_CHECK_OK, FakeGateway, FakeSearch
 from researchops.cli import app
+from researchops.observability import tracing
+from researchops.prompts.loader import ACTIVE, active_tags, load_prompt
 
 PLAN = {"subtasks": [{"id": f"t{i}", "question": f"sub-question {i}", "why": "needed"}
                      for i in (1, 2, 3)]}
@@ -19,6 +21,13 @@ def test_ask_runs_the_graph_and_saves_run_files(monkeypatch):
     # Swap the two places that would create real (paid) clients.
     monkeypatch.setattr("researchops.llm.gateway.LLMGateway", lambda: fake_gw)
     monkeypatch.setattr("researchops.tools.search.tavily", lambda: FakeSearch())
+    seen = {}       # T4.5: what traced_run hands Langfuse (tracing is off in tests, so record it)
+    real_propagate = tracing.propagate_attributes
+
+    def spy(**kw):
+        seen.update(kw)
+        return real_propagate(**kw)
+    monkeypatch.setattr(tracing, "propagate_attributes", spy)
 
     # Invoked with "ask": proves the Week 1 @app.callback() still keeps `ask` a subcommand.
     result = CliRunner().invoke(app, ["ask", "How do mRNA vaccines work?"])
@@ -39,6 +48,10 @@ def test_ask_runs_the_graph_and_saves_run_files(monkeypatch):
     assert saved.endswith("| c2 | The sky is blue. | supported (S1#1) | [1] |")
     stats = json.loads(md.with_suffix(".json").read_text())
     assert stats["question"] == "How do mRNA vaccines work?"
+    # T4.5 (S4.6): the run row names the exact prompts; the trace carries them as tags too.
+    assert stats["prompt_versions"] == active_tags() and len(active_tags()) == 7
+    assert seen["tags"][-7:] == active_tags() and "claude-haiku-5-5" in seen["tags"]
+    assert seen["session_id"] == md.stem
     assert stats["sources"] == 6 and stats["subtasks"] == 3 and stats["failed_subtasks"] == []
     assert stats["seconds"] >= 0
     # T2.6 / D5: totals over ALL calls, per agent, and the findings themselves.
@@ -94,6 +107,11 @@ def test_both_verify_rounds_are_saved_when_the_report_is_revised(monkeypatch):
     log = next(Path("runs").glob("*.log")).read_text(encoding="utf-8")
     assert "verify round 1: 2 claims, 1 supported, 0 contradicted, 1 not_found -> unsupported 50.0%" in log
     assert "verify round 2: 2 claims, 2 supported" in log
+    # T4.5: this run uses all 7 prompts (revise included); each agent sent its file's text.
+    sent = {(agent, task): system for agent, task, system in fake_gw.systems if task != "write"}
+    assert sent[("planner", "plan")] == load_prompt("planner").text
+    assert sent[("verifier", "verify")] == load_prompt("verify").text
+    assert {system for *_, system in fake_gw.systems} == {load_prompt(n).text for n in ACTIVE}
 
 
 def test_usage_summary_totals_and_cut_offs():
@@ -166,6 +184,7 @@ def test_jsonl_log_has_the_same_run_with_run_id_on_every_line(monkeypatch):
     assert any("verify c1: supported in S1#1" in e for e in events)      # indented in the text log
     started = next(x for x in lines if x.get("event_name") == "run_started")
     assert started["question_len"] == len("How do mRNA vaccines work?")
+    assert started["prompt_versions"] == active_tags()          # T4.5: a list field in the JSON
     finished = next(x for x in lines if x.get("event_name") == "run_finished")
     assert finished["llm_calls"] == 9 and finished["revisions"] == 0
     assert any(e.startswith("tracing: off") for e in events)      # no keys in tests

@@ -82,7 +82,9 @@ async def test_progress_events_cover_every_stage():
 
 async def test_analyst_prompt_and_limit_agree():
     # D4: at most 12 key points + a disagreements list, max_tokens 2500 (S2.5b: 1500).
-    from researchops.agents.analyst_writer import ANALYST_MAX_TOKENS, ANALYST_SYSTEM
+    from researchops.agents.analyst_writer import ANALYST_MAX_TOKENS
+    from researchops.prompts.loader import load_prompt
+    ANALYST_SYSTEM = load_prompt("analyst").text
     gw = gateway()
     await run(gw, FakeSearch())
     assert ANALYST_MAX_TOKENS == 2500

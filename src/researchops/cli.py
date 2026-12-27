@@ -138,16 +138,22 @@ def ask(question: str,
     from researchops.config import get_settings
     from researchops.llm.gateway import LLMGateway
     from researchops.observability.tracing import flush_tracing, init_tracing
+    from researchops.prompts.loader import active_tags
     s = get_settings()
+    prompts = active_tags()      # T4.5 (S4.6): e.g. "planner@v1#850b54", one per active prompt
     log.info("run %s started: %r", run_id, question,
-             extra={"event_name": "run_started", "question_len": len(question)})
+             extra={"event_name": "run_started", "question_len": len(question),
+                    "prompt_versions": prompts})
     log.info("models: smart=%s fast=%s, thinking %s, max %d LLM calls in flight",
              s.model_smart, s.model_fast, "on" if s.llm_thinking else "off", s.llm_max_concurrency)
+    log.info("prompts: %s", ", ".join(prompts))
     init_tracing(s.langfuse_public_key, s.langfuse_secret_key, s.langfuse_base_url)
     try:
         gw = LLMGateway()
         t0 = time.perf_counter()
-        tags = sorted({s.model_smart, s.model_fast})   # T4.5 adds prompt versions
+        # S4.6: prompt tags on the trace; not in S4.6: the model names too (kept from T4.1), so
+        # Langfuse can filter runs by model as well as by prompt version.
+        tags = sorted({s.model_smart, s.model_fast}) + prompts
         final, rounds = asyncio.run(traced_run(run_id, "cli", question, gw, tags))
         seconds = round(time.perf_counter() - t0, 2)
         # T3.5: finalize built the whole report: draft + notes + sources (D3) + Verification table.
@@ -155,7 +161,7 @@ def ask(question: str,
         usage = usage_summary(gw.usage)
         questions = {t.id: t.question for t in final["plan"].subtasks}
         verdict_of = {v.claim_id: v for v in final.get("verdicts", [])}
-        stats = {"question": question, "seconds": seconds,
+        stats = {"question": question, "prompt_versions": prompts, "seconds": seconds,
                  "sources": len(final["sources"]), "subtasks": len(final["plan"].subtasks),
                  "failed_subtasks": [f.subtask_id for f in final["findings"] if f.error],
                  "revisions": final.get("revisions", 0),
